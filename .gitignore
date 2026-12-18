@@ -1,0 +1,14 @@
+# 避免把機密 API Key 與暫存檔上傳到 Git
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+logs/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+

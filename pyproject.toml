@@ -1,0 +1,20 @@
+[project]
+name = "desktop-ai-assistant"
+version = "1.0.0"
+description = "桌面 AI 智慧助手（PyQt6 桌面精靈 + AI Agent DAG + 股市、大數據新聞與智慧行程）"
+requires-python = ">=3.13"
+dependencies = [
+    "PyQt6>=6.8.0",
+    "google-genai>=1.0.0",
+    "apscheduler>=3.10.4",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+exclude = [".venv", "__pycache__", "logs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+# 繁體中文註解與介面文案包含全形標點（，。：（）），關閉誤報的全形字元檢查與過長中文字串行長限制
+ignore = ["RUF001", "RUF002", "RUF003", "E501"]
