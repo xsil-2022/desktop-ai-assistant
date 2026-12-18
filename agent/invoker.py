@@ -1,47 +1,37 @@
 import threading
-from pathlib import Path
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from core.base_skill import BaseSkill, SkillResult
-from skills.os_organize_files import OrganizeFilesSkill
 
 
 class CommandInvoker:
-    """命令模式執行器：使用執行緒安全的 Undo/Redo 雙堆疊管理可復原的電腦操作（支援跨重啟持久化）"""
+    """命令模式執行器：使用執行緒安全的 Undo/Redo 雙堆疊管理可復原的電腦操作（遵循 DIP，由外部注入持久化紀錄與技能工廠）"""
 
     def __init__(
         self,
-        persist_history: bool = False,
-        history_path: Path | None = None,
+        hydrated_commands: Iterable[tuple[BaseSkill, dict[str, Any]]] | None = None,
+        skill_factory: Callable[[type[BaseSkill]], BaseSkill] | None = None,
     ):
         self._lock = threading.RLock()
-        self._undo_stack: list[tuple[BaseSkill, dict[str, Any]]] = []
+        self._undo_stack: list[tuple[BaseSkill, dict[str, Any]]] = list(hydrated_commands or ())
         self._redo_stack: list[tuple[BaseSkill, dict[str, Any]]] = []
-        self._history_path: Path | None = (
-            history_path
-            if history_path is not None
-            else (OrganizeFilesSkill.DEFAULT_HISTORY_PATH if persist_history else None)
+        self._skill_factory: Callable[[type[BaseSkill]], BaseSkill] = (
+            skill_factory or self._default_factory
         )
-        if persist_history and self._history_path is not None:
-            self._hydrate_persisted_undo()
 
-    def _hydrate_persisted_undo(self):
-        """從磁碟載入尚未復原的檔案整理紀錄，重開程式後依然可復原"""
-        with self._lock:
-            for skill_instance, params in OrganizeFilesSkill.load_persisted_batches(
-                self._history_path
-            ):
-                self._undo_stack.append((skill_instance, params))
-
-    def _instantiate_skill(self, skill_cls: type[BaseSkill]) -> BaseSkill:
-        if issubclass(skill_cls, OrganizeFilesSkill):
-            return skill_cls(history_path=self._history_path)
+    @staticmethod
+    def _default_factory(skill_cls: type[BaseSkill]) -> BaseSkill:
         return skill_cls()
+
+    def create_skill(self, skill_cls: type[BaseSkill]) -> BaseSkill:
+        """透過注入的工廠建立技能實例，維持核心層與具體外掛實作解耦"""
+        return self._skill_factory(skill_cls)
 
     def execute_command(self, skill_cls: type[BaseSkill], params: dict[str, Any]) -> SkillResult:
         with self._lock:
             # 每次執行獨立實例化，保留該次操作的專屬復原快照
-            skill_instance = self._instantiate_skill(skill_cls)
+            skill_instance = self.create_skill(skill_cls)
             safe_params = dict(params) if isinstance(params, dict) else {}
             result = skill_instance.execute(safe_params)
             # 僅將支援 undo() 的操作推入雙堆疊，避免像 open_app 等不可復原工具卡住復原堆疊

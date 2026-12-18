@@ -4,7 +4,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +17,8 @@ from agent.offline_planner import OfflinePlanner
 from agent.registry import SkillRegistry
 from analytics.schedule_optimizer import ScheduleOptimizer
 from analytics.user_store import UserPreferencesStore
-from core.base_skill import RiskLevel
+from core.base_skill import BaseSkill, RiskLevel
 from core.signals import SignalBridge
-from skills.skill_schedule import DailyScheduleSkill
 
 logger = logging.getLogger(__name__)
 
@@ -582,7 +581,7 @@ class AgentWorker(QThread):
 
                 # 4. 高風險安全閥檢查（先進行 Dry-Run 預演，讓使用者看清搬移明細再決定）
                 if skill_cls.risk_level == RiskLevel.HIGH:
-                    preview_res = skill_cls().preview(args)
+                    preview_res = self.invoker.create_skill(skill_cls).preview(args)
                     if preview_res is not None and not preview_res.success:
                         failed_task_ids.add(task_id)
                         had_user_cancel_or_preview_stop = True
@@ -782,7 +781,7 @@ class AgentWorker(QThread):
     ) -> dict[str, Any]:
         """唯讀匯報使用者目前排好的每日行程：絕不改動或重排原行程，並確保永遠快速回覆！"""
         rows = self._load_current_schedule_rows()
-        base_report = DailyScheduleSkill.format_schedule_report(rows, is_view_only=True)
+        base_report = ScheduleOptimizer.format_schedule_report(rows, is_view_only=True)
         if genai_ready and api_key:
             schedule_text = "\n".join(
                 f"- {r['time']}｜{r['task']}（{r['priority']}）" for r in rows
@@ -1123,14 +1122,23 @@ class AgentController(QObject):
         self,
         signals: SignalBridge,
         briefing_provider: Callable[[], dict[str, Any]] | None = None,
-        persist_history: bool = True,
+        invoker: CommandInvoker | None = None,
+        hydrated_commands: Iterable[tuple[BaseSkill, dict[str, Any]]] | None = None,
+        skill_factory: Callable[[type[BaseSkill]], BaseSkill] | None = None,
     ):
         super().__init__()
         self.signals = signals
         self.briefing_provider = briefing_provider
         self.registry = SkillRegistry("skills")
         self.registry.discover()
-        self.invoker = CommandInvoker(persist_history=persist_history)
+        self.invoker = (
+            invoker
+            if invoker is not None
+            else CommandInvoker(
+                hydrated_commands=hydrated_commands,
+                skill_factory=skill_factory,
+            )
+        )
         self.memory = MemoryManager()
         self._active_worker: AgentWorker | None = None
         self._last_user_prompt: str | None = None

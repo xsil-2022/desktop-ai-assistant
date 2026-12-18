@@ -1,5 +1,4 @@
 import re
-from datetime import datetime
 from typing import Any, ClassVar
 
 from analytics.schedule_optimizer import ScheduleOptimizer
@@ -38,44 +37,8 @@ class DailyScheduleSkill(BaseSkill):
 
     @staticmethod
     def format_schedule_report(rows: list[dict[str, str]], is_view_only: bool = True) -> str:
-        """將現有行程表格式化為清晰、帶目前時間進度提醒的文字匯報"""
-        if not rows:
-            return (
-                "📅 目前今天還沒有安排任何行程喔～你可以到「📅 每日行程」分頁自由新增並自選時間！"
-            )
-
-        now = datetime.now()
-        now_min = now.hour * 60 + now.minute
-        current_item: str | None = None
-        next_item: str | None = None
-
-        for r in rows:
-            m = re.match(r"(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})", str(r.get("time", "")))
-            if not m:
-                continue
-            s_min = int(m.group(1)) * 60 + int(m.group(2))
-            e_min = int(m.group(3)) * 60 + int(m.group(4))
-            label = f"{r['time']}「{r['task']}」"
-            if s_min <= now_min < e_min and current_item is None:
-                current_item = label
-            elif s_min >= now_min and next_item is None:
-                next_item = label
-
-        lines = [f"  • {r['time']}｜{r['task']}（{r['priority']}）" for r in rows]
-        header = (
-            f"📅 幫你匯報今天已排好的行程（共 {len(rows)} 個時段）："
-            if is_view_only
-            else "📅 今日智慧行程表已更新完成："
-        )
-        parts = [header, "\n".join(lines)]
-        if is_view_only:
-            if current_item:
-                parts.append(f"⏰ 目前正在進行：{current_item}")
-            if next_item:
-                parts.append(f"🔜 接下來即將進行：{next_item}")
-            elif not current_item:
-                parts.append("🌙 今天的表定行程都已經告一段落囉，好好放鬆休息吧！")
-        return "\n".join(parts)
+        """委派給 ScheduleOptimizer 進行行程匯報格式化（保留原介面相容）"""
+        return ScheduleOptimizer.format_schedule_report(rows, is_view_only=is_view_only)
 
     @staticmethod
     def _parse_task_entry(raw: Any, idx: int) -> dict[str, Any] | None:

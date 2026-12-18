@@ -1,10 +1,12 @@
+import contextlib
 import subprocess
 import sys
+import threading
 import webbrowser
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -27,6 +29,8 @@ from analytics.user_store import UserPreferencesStore
 class GoogleCalendarDialog(QDialog):
     """Google 日曆雙向連結設定與同步視窗（免 Google Cloud 申請即可同步與匯出）"""
 
+    _sync_finished = pyqtSignal(int, bool, str)  # ty: ignore[missing-argument]
+
     def __init__(
         self,
         store: UserPreferencesStore,
@@ -40,6 +44,12 @@ class GoogleCalendarDialog(QDialog):
         self._get_schedule_rows = get_schedule_rows
         self._get_selected_row = get_selected_row
         self._on_schedule_synced = on_schedule_synced
+        self._sync_in_progress = False
+        self._sync_seq = 0
+        self._closed = False
+        self._cancel_event = threading.Event()
+        self._sync_thread: threading.Thread | None = None
+        self._sync_finished.connect(self._on_sync_finished)
 
         self.setWindowTitle("📆 連結與同步 Google 日曆")
         self.setMinimumWidth(600)
@@ -105,6 +115,11 @@ class GoogleCalendarDialog(QDialog):
             QPushButton#AccentBtn:hover {
                 background-color: #394366;
             }
+            QPushButton:disabled {
+                background-color: #25283B;
+                color: #6C7086;
+                border: 1px solid #2F334D;
+            }
         """)
 
         layout = QVBoxLayout(self)
@@ -141,16 +156,16 @@ class GoogleCalendarDialog(QDialog):
 
         pull_btn_row = QHBoxLayout()
         pull_btn_row.setSpacing(8)
-        save_sync_btn = QPushButton("🔄 儲存網址並立即同步今日行程")
-        save_sync_btn.setObjectName("PrimaryBtn")
-        save_sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        save_sync_btn.clicked.connect(self._on_save_and_sync)
+        self.save_sync_btn = QPushButton("🔄 儲存網址並立即同步今日行程")
+        self.save_sync_btn.setObjectName("PrimaryBtn")
+        self.save_sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_sync_btn.clicked.connect(self._on_save_and_sync)
 
         open_cal_btn = QPushButton("📆 開啟 Google 日曆")
         open_cal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         open_cal_btn.clicked.connect(lambda: webbrowser.open(GOOGLE_CALENDAR_HOME_URL))
 
-        pull_btn_row.addWidget(save_sync_btn, 1)
+        pull_btn_row.addWidget(self.save_sync_btn, 1)
         pull_btn_row.addWidget(open_cal_btn)
         layout.addLayout(pull_btn_row)
 
@@ -193,7 +208,15 @@ class GoogleCalendarDialog(QDialog):
         footer.addWidget(close_btn)
         layout.addLayout(footer)
 
+    def _set_sync_ui_busy(self, busy: bool):
+        self._sync_in_progress = busy
+        self.save_sync_btn.setEnabled(not busy)
+        self.ics_url_input.setEnabled(not busy)
+        self.save_sync_btn.setText("⏳ 同步中..." if busy else "🔄 儲存網址並立即同步今日行程")
+
     def _on_save_and_sync(self):
+        if self._sync_in_progress:
+            return
         raw = self.ics_url_input.text().strip()
         norm = GoogleCalendarSync.normalize_ics_url(raw)
         self.store.save_google_calendar_url(norm)
@@ -201,12 +224,43 @@ class GoogleCalendarDialog(QDialog):
             self.status_label.setText("🗑️ 已清除 Google 日曆 iCal 同步網址。")
             return
         self.ics_url_input.setText(norm)
-        self.status_label.setText("⏳ 正在從 Google 日曆抓取今日活動...")
-        ok, msg, _ = GoogleCalendarSync.sync_configured_calendar(store=self.store)
+        self.status_label.setText("⏳ 正在背景從 Google 日曆抓取今日活動（畫面可照常操作）...")
+        self._set_sync_ui_busy(True)
+        self._sync_seq += 1
+        seq = self._sync_seq
+        cancel_event = self._cancel_event
+
+        def _worker():
+            try:
+                ok, msg, _ = GoogleCalendarSync.sync_configured_calendar(store=self.store)
+            except Exception as exc:
+                ok, msg = False, f"同步 Google 日曆失敗：{exc}"
+            if cancel_event.is_set():
+                return
+            # 若對話框在網路回應前已關閉銷毀，安全忽略避免崩潰
+            with contextlib.suppress(RuntimeError):
+                self._sync_finished.emit(seq, ok, msg)
+
+        self._sync_thread = threading.Thread(
+            target=_worker,
+            name="GoogleCalendarSyncThread",
+            daemon=True,
+        )
+        self._sync_thread.start()
+
+    def _on_sync_finished(self, seq: int, ok: bool, msg: str):
+        if self._closed or seq != self._sync_seq:
+            return
+        self._set_sync_ui_busy(False)
         icon = "✅" if ok else "⚠️"
         self.status_label.setText(f"{icon} {msg}")
         if ok:
             self._on_schedule_synced(msg)
+
+    def done(self, a0: int):
+        self._closed = True
+        self._cancel_event.set()
+        super().done(a0)
 
     def _on_add_selected_to_web(self):
         selected = self._get_selected_row()

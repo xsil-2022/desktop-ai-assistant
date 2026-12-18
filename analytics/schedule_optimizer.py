@@ -1,7 +1,8 @@
 import heapq
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, ClassVar
 
 
@@ -18,6 +19,8 @@ class TaskItem:
 
 class ScheduleOptimizer:
     """使用 Min-Heap + 貪婪區間排程與拓撲相依檢查，支援固定自選時段與自動補位排程"""
+
+    BUFFER_MIN: ClassVar[int] = 10  # 相鄰任務間預設緩衝（分鐘）
 
     PRIORITY_BADGE: ClassVar[dict[int, str]] = {
         1: "🔥 優先處理",
@@ -101,8 +104,8 @@ class ScheduleOptimizer:
         """
         輸出相容介面表格的排程列表：
         [{"time": "09:00 - 11:00", "task": "...", "priority": "..."}]
-        - 有指定 start_min 的任務固定在自選時段（不受 09:00~18:00 限制）
-        - 未指定 start_min 的任務由 Min-Heap 依優先度與相依關係自動填入空檔
+        - 有指定 start_min 的任務固定在自選時段（不受 09:00~18:00 限制），並記錄結束時間供相依任務遵循
+        - 未指定 start_min 的任務由 Min-Heap 依優先度與相依關係自動填入空檔，不會早於任何前置任務完成時間
         """
         if not tasks:
             return []
@@ -124,15 +127,29 @@ class ScheduleOptimizer:
                     adj[dep].append(t.task_id)
                     in_degree[t.task_id] += 1
 
+        # 0. 先做 Kahn 拓撲可達性檢查，僅預占無循環相依的固定任務（避免循環任務被排入又重複報 Cycle）
+        check_deg = dict(in_degree)
+        reach_q: deque[str] = deque(tid for tid, deg in check_deg.items() if deg == 0)
+        acyclic_ids: set[str] = set()
+        while reach_q:
+            tid = reach_q.popleft()
+            acyclic_ids.add(tid)
+            for nxt_id in adj[tid]:
+                check_deg[nxt_id] -= 1
+                if check_deg[nxt_id] == 0:
+                    reach_q.append(nxt_id)
+
         break_start, break_end = lunch_break
         timed_entries: list[tuple[int, dict[str, str]]] = []
         overflow_rows: list[dict[str, str]] = []
         scheduled_ids: set[str] = set()
         pinned_blocks: list[tuple[int, int]] = []
+        pinned_intervals: dict[str, tuple[int, int]] = {}
+        pinned_overlap_ids: set[str] = set()
 
-        # 1. 先預占所有使用者自選固定時段，並偵測固定時段彼此是否重疊
+        # 1. 先預占所有無循環相依的自選固定時段，並偵測固定時段彼此是否重疊
         pinned_tasks = sorted(
-            [t for t in tasks if t.start_min is not None],
+            [t for t in tasks if t.start_min is not None and t.task_id in acyclic_ids],
             key=lambda x: (x.start_min or 0, x.priority, x.task_id),
         )
         for task in pinned_tasks:
@@ -140,55 +157,83 @@ class ScheduleOptimizer:
             dur = max(5, int(task.duration_min))
             start_t = task.start_min
             end_t = start_t + dur
-            badge = self.PRIORITY_BADGE.get(task.priority, "🟢 一般")
-            has_overlap = any(
-                start_t < b_end and end_t > b_start for b_start, b_end in pinned_blocks
-            )
-            overlap_note = " ⚠️ 時段重疊" if has_overlap else ""
-            timed_entries.append(
-                (
-                    start_t,
-                    {
-                        "time": f"{self._fmt_time(start_t)} - {self._fmt_time(end_t)}",
-                        "task": task.name,
-                        "priority": f"{badge} · 📌 自選{overlap_note}",
-                    },
-                )
-            )
+            if any(start_t < b_end and end_t > b_start for b_start, b_end in pinned_blocks):
+                pinned_overlap_ids.add(task.task_id)
+            pinned_intervals[task.task_id] = (start_t, end_t)
             pinned_blocks.append((start_t, end_t))
 
-        # 2. 使用 Min-Heap + 拓撲順序安排其餘未固定時間的彈性任務
-        #    （固定任務在拓撲圖中仍照常解鎖相依任務，不重複排入）
+        # 2. 使用 Min-Heap + 拓撲順序安排任務：
+        #    - 固定任務保留自選時段，同時記錄其結束時間並推進相依任務的最早可開始時間
+        #    - 彈性任務以自身前置完成時間為下界，透過 occupied_blocks 填入最早不重疊空檔
         min_heap: list[tuple[int, int, int, str]] = []
         for t in tasks:
             if in_degree[t.task_id] == 0:
                 safe_dur = max(5, int(t.duration_min))
                 heapq.heappush(min_heap, (t.priority, t.deadline_min, safe_dur, t.task_id))
 
-        pinned_covers_lunch = any(
+        has_lunch = break_end > break_start and not any(
             b_start < break_end and b_end > break_start for b_start, b_end in pinned_blocks
         )
-        # 彈性任務須避開所有自選固定時段（含前後 10 分鐘緩衝）
-        flex_blocked: list[tuple[int, int]] = sorted(
-            [(b_start, b_end + 10) for b_start, b_end in pinned_blocks]
+        buf = self.BUFFER_MIN
+        # 彈性任務須避開所有已占用時段（自選固定時段與已排入彈性任務皆保留前後 10 分鐘緩衝）
+        occupied_blocks: list[tuple[int, int]] = sorted(
+            (max(0, b_start - buf), b_end + buf) for b_start, b_end in pinned_blocks
         )
 
-        cursor = day_start_min
+        # 記錄每個任務的實際結束時間、前置任務要求的最早開始時間，以及前置是否已順延
+        task_end_min: dict[str, int] = {}
+        dep_ready_min: dict[str, int] = {t.task_id: day_start_min for t in tasks}
+        dep_raw_end_min: dict[str, int] = {t.task_id: 0 for t in tasks}
+        dep_overflowed: set[str] = set()
+        overflowed_ids: set[str] = set()
         lunch_inserted = False
 
         while min_heap:
             prio, deadline, duration, tid = heapq.heappop(min_heap)
             task = task_map[tid]
             scheduled_ids.add(tid)
+            badge = self.PRIORITY_BADGE.get(prio, "🟢 一般")
 
-            if task.start_min is None:
-                # 繞開已固定的自選時段
-                start_t = self._find_next_free_start(cursor, duration, flex_blocked)
+            if task.start_min is not None:
+                start_t, end_t = pinned_intervals[tid]
+                notes: list[str] = []
+                if tid in pinned_overlap_ids:
+                    notes.append("⚠️ 時段重疊")
+                if tid in dep_overflowed:
+                    notes.append("⚠️ 前置已順延")
+                elif start_t < dep_raw_end_min[tid]:
+                    notes.append("⚠️ 早於前置任務")
+                note_suffix = f" {' '.join(notes)}" if notes else ""
+                timed_entries.append(
+                    (
+                        start_t,
+                        {
+                            "time": f"{self._fmt_time(start_t)} - {self._fmt_time(end_t)}",
+                            "task": task.name,
+                            "priority": f"{badge} · 📌 自選{note_suffix}",
+                        },
+                    )
+                )
+                # 記錄固定任務結束時間（若其前置更晚完成，亦保留傳遞相依下界）
+                task_end_min[tid] = max(end_t, dep_raw_end_min[tid])
+            elif tid in dep_overflowed:
+                overflowed_ids.add(tid)
+                overflow_rows.append(
+                    {
+                        "time": "順延至明日",
+                        "task": f"{task.name} ({duration}分)",
+                        "priority": f"{badge} / 前置任務已順延",
+                    }
+                )
+            else:
+                earliest = dep_ready_min[tid]
+                # 繞開已固定的自選時段與先前排入的彈性任務
+                start_t = self._find_next_free_start(earliest, duration, occupied_blocks)
 
-                # 若彈性任務會撞到午休且使用者未在午休自選固定行程，則先排入午休緩衝
+                # 若彈性任務會撞到午休且使用者未在午休自選固定行程，則先排入午休緩衝並鎖定午休區間
                 if (
-                    not lunch_inserted
-                    and not pinned_covers_lunch
+                    has_lunch
+                    and not lunch_inserted
                     and start_t < break_end
                     and (start_t + duration) > break_start
                 ):
@@ -203,14 +248,16 @@ class ScheduleOptimizer:
                         )
                     )
                     lunch_inserted = True
+                    occupied_blocks.append((break_start, break_end))
+                    occupied_blocks.sort()
                     start_t = self._find_next_free_start(
-                        max(start_t, break_end), duration, flex_blocked
+                        max(start_t, break_end), duration, occupied_blocks
                     )
 
                 end_t = start_t + duration
-                badge = self.PRIORITY_BADGE.get(prio, "🟢 一般")
 
                 if end_t > day_end_min:
+                    overflowed_ids.add(tid)
                     overflow_rows.append(
                         {
                             "time": "順延至明日",
@@ -230,10 +277,21 @@ class ScheduleOptimizer:
                             },
                         )
                     )
-                    cursor = end_t + 10  # 任務間自動保留 10 分鐘緩衝
+                    task_end_min[tid] = end_t
+                    occupied_blocks.append((max(0, start_t - buf), end_t + buf))
+                    occupied_blocks.sort()
 
-            # 解鎖依賴此任務的後續任務並推進 Min-Heap
+            # 解鎖依賴此任務的後續任務並傳遞實際結束時間／順延狀態
+            finished_at = task_end_min.get(tid)
+            is_overflowed = tid in overflowed_ids or (
+                task.start_min is not None and tid in dep_overflowed
+            )
             for nxt_id in adj[tid]:
+                if is_overflowed:
+                    dep_overflowed.add(nxt_id)
+                if finished_at is not None:
+                    dep_raw_end_min[nxt_id] = max(dep_raw_end_min[nxt_id], finished_at)
+                    dep_ready_min[nxt_id] = max(dep_ready_min[nxt_id], finished_at + buf)
                 in_degree[nxt_id] -= 1
                 if in_degree[nxt_id] == 0:
                     nxt = task_map[nxt_id]
@@ -314,3 +372,44 @@ class ScheduleOptimizer:
             if (name := str(item.get("name", "")).strip())
         ]
         return tasks or cls.get_default_tasks()
+
+    @staticmethod
+    def format_schedule_report(rows: list[dict[str, str]], is_view_only: bool = True) -> str:
+        """將現有行程表格式化為清晰、帶目前時間進度提醒的文字匯報"""
+        if not rows:
+            return (
+                "📅 目前今天還沒有安排任何行程喔～你可以到「📅 每日行程」分頁自由新增並自選時間！"
+            )
+
+        now = datetime.now()
+        now_min = now.hour * 60 + now.minute
+        current_item: str | None = None
+        next_item: str | None = None
+
+        for r in rows:
+            m = re.match(r"(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})", str(r.get("time", "")))
+            if not m:
+                continue
+            s_min = int(m.group(1)) * 60 + int(m.group(2))
+            e_min = int(m.group(3)) * 60 + int(m.group(4))
+            label = f"{r['time']}「{r['task']}」"
+            if s_min <= now_min < e_min and current_item is None:
+                current_item = label
+            elif s_min >= now_min and next_item is None:
+                next_item = label
+
+        lines = [f"  • {r['time']}｜{r['task']}（{r['priority']}）" for r in rows]
+        header = (
+            f"📅 幫你匯報今天已排好的行程（共 {len(rows)} 個時段）："
+            if is_view_only
+            else "📅 今日智慧行程表已更新完成："
+        )
+        parts = [header, "\n".join(lines)]
+        if is_view_only:
+            if current_item:
+                parts.append(f"⏰ 目前正在進行：{current_item}")
+            if next_item:
+                parts.append(f"🔜 接下來即將進行：{next_item}")
+            elif not current_item:
+                parts.append("🌙 今天的表定行程都已經告一段落囉，好好放鬆休息吧！")
+        return "\n".join(parts)

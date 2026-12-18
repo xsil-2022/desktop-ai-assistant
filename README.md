@@ -29,6 +29,9 @@
 ├── skills/                  # 自動載入的 7 個技能模組（開程式、整理檔案、股市、行程、新聞、日曆）
 ├── ui/                      # PyQt6 主視窗、桌面精靈、狀態機、跑馬燈與對話框
 ├── assets/                  # 預設小助理透明立繪素材
+├── test_algorithms.py       # 7 大演算法與 DIP 架構自動化單元測試（unittest）
+├── benchmark.py             # 不同規模 N 的演算法效能實測與折線圖產生器
+├── benchmark_results.png    # 6 合 1 演算法複雜度實測折線圖（由 benchmark.py 產出）
 ├── .env.example             # 環境變數設定範本
 ├── pyproject.toml           # 專案與 Ruff 靜態檢查設定
 └── requirements.txt         # Python 套件相依清單
@@ -76,3 +79,15 @@ GEMINI_API_KEY=你的_Gemini_API_Key
 ```
 
 啟動後桌面右下角／畫面中會立即出現小助理精靈，點擊即可打開主視窗開始使用；右鍵點擊精靈可切換外觀、手動觸發每日簡報或測試早安行程詢問。
+
+## 演算法自動化測試與效能實測
+
+不需安裝額外套件，使用專案既有虛擬環境即可直接執行：
+
+```powershell
+# 執行 25 項核心演算法邊界測試與 DIP 架構審計
+.\.venv\Scripts\python.exe test_algorithms.py
+
+# 執行不同規模 N 的效能實測，印出 Markdown 數據表並產生 benchmark_results.png 折線圖
+.\.venv\Scripts\python.exe benchmark.py
+```
