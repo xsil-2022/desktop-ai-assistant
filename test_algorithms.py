@@ -1,11 +1,13 @@
 """核心演算法與資料結構自動化單元測試（支援 `python test_algorithms.py` 或 `python -m unittest`）"""
 
 import ast
+import os
 import random
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from agent.dag_planner import DAGPlanner
 from agent.invoker import CommandInvoker
@@ -113,6 +115,36 @@ class TestStockSlidingWindowAndDP(unittest.TestCase):
                 best_gain = max(best_gain, gain)
         self.assertEqual(got_gain, round(best_gain * 100.0, 2))
         self.assertLessEqual(buy_i, sell_i)
+
+    def test_invalid_ticker_and_offline_never_fabricate_prices(self):
+        """查無代號（如 NOTAREALSTOCK）或離線時必須明確提示失敗，絕不生成隨機假股價或投資建議"""
+        StockAnalyzer._price_cache.clear()
+        StockAnalyzer._fail_until = 0.0
+        analyzer = StockAnalyzer()
+
+        # 1. 離線模式絕不編造假股價
+        with patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "1"}):
+            self.assertEqual(StockAnalyzer.fetch_prices("2330.TW"), [])
+            rep_offline = analyzer.analyze_ticker("NOTAREALSTOCK")
+            self.assertFalse(rep_offline["ok"])
+            self.assertEqual(rep_offline["price"], "無法取得報價")
+            self.assertNotIn("偏多續抱", rep_offline["advice"])
+            self.assertNotIn("防禦觀望", rep_offline["advice"])
+
+        # 2. 模擬 Yahoo Finance 查無代號（LookupError），不可回傳假價格且不可觸發全域斷網冷卻
+        with (
+            patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "0"}),
+            patch.object(
+                StockAnalyzer,
+                "_fetch_yahoo_chart_prices",
+                side_effect=LookupError("Yahoo Finance 查無股票代號「NOTAREALSTOCK」"),
+            ),
+        ):
+            rep_bad = analyzer.analyze_ticker("NOTAREALSTOCK")
+            self.assertFalse(rep_bad["ok"])
+            self.assertEqual(rep_bad["price"], "無法取得報價")
+            self.assertIn("查無股票代號", rep_bad["advice"])
+            self.assertEqual(StockAnalyzer._fail_until, 0.0)
 
 
 class TestScheduleOptimizer(unittest.TestCase):
@@ -334,6 +366,19 @@ class TestNewsDeduplicationAndTFIDF(unittest.TestCase):
 
         hot = NewsAnalyzer.extract_hot_keywords(articles, top_k=5)
         self.assertTrue(len(hot) > 0)
+
+    def test_offline_rss_never_returns_fake_news(self):
+        """離線或無法連線 Google News RSS 時必須回傳空清單並明確標示失敗，不顯示寫死假新聞"""
+        NewsAnalyzer._cached_corpus.clear()
+        NewsAnalyzer._cache_timestamp = 0.0
+        NewsAnalyzer._fail_until = 0.0
+        with patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "1"}):
+            payload = NewsAnalyzer().build_daily_broadcast()
+            self.assertFalse(payload["is_live"])
+            self.assertEqual(payload["articles"], [])
+            self.assertEqual(payload["total_scraped"], 0)
+            self.assertIn("離線", payload["error"])
+            self.assertIn("假新聞", payload["broadcast_script"])
 
 
 class _DummyUndoableSkill(BaseSkill):

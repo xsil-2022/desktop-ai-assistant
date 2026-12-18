@@ -1,9 +1,9 @@
 import json
 import math
 import os
-import random
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +12,11 @@ from urllib.parse import quote
 
 
 class MinMaxSegmentTree:
-    """線段樹：支援 O(log N) 查詢任意歷史區間 [l, r] 的最高價與最低價"""
+    """
+    線段樹：O(N) 建樹，支援 O(log N) 查詢任意歷史區間 [l, r] 的最高價與最低價。
+    註：若只需對少量資料（如 60 天）做單次區間查詢，直接使用內建 min()/max() 即可；
+    此資料結構係供高頻多次歷史區間查詢與 benchmark.py 複雜度對照實驗（N >= 2,000 時顯著加速）。
+    """
 
     def __init__(self, prices: list[float]):
         self.n = len(prices)
@@ -151,7 +155,7 @@ class StockAnalyzer:
 
     @classmethod
     def _fetch_yahoo_chart_prices(cls, ticker: str, days: int) -> list[float]:
-        """直接呼叫 Yahoo Finance v8 Chart API（0 套件啟動耗時、完全避開中文路徑 curl SSL 錯誤、8 檔平行只要 ~0.3 秒）"""
+        """直接呼叫 Yahoo Finance v8 Chart API 取得歷史日收盤價（查無代號與網路失敗分開回報）"""
         range_param = "3mo" if days <= 65 else ("6mo" if days <= 130 else "1y")
         encoded = quote(ticker, safe=".")
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range={range_param}&interval=1d"
@@ -162,19 +166,35 @@ class StockAnalyzer:
                 "Accept": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        results = (data.get("chart") or {}).get("result") or []
+        try:
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 404):
+                raise LookupError(f"Yahoo Finance 查無股票代號「{ticker}」") from exc
+            raise ConnectionError(f"Yahoo Finance 回應錯誤（HTTP {exc.code}）") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise ConnectionError(f"無法連線至 Yahoo Finance（{exc}）") from exc
+
+        chart = data.get("chart") or {}
+        if chart.get("error"):
+            desc = (chart["error"] or {}).get("description") or f"查無代號「{ticker}」"
+            raise LookupError(f"Yahoo Finance 查無資料：{desc}")
+        results = chart.get("result") or []
         if not results:
-            return []
+            raise LookupError(f"Yahoo Finance 查無股票代號「{ticker}」")
         quotes = ((results[0].get("indicators") or {}).get("quote") or [{}])[0]
         raw_closes = quotes.get("close") or []
         closes = [round(float(x), 2) for x in raw_closes if x is not None]
-        return closes[-days:] if len(closes) >= 20 else []
+        if len(closes) < 20:
+            raise LookupError(f"「{ticker}」可用歷史收盤價不足 20 筆（實際 {len(closes)} 筆）")
+        return closes[-days:]
 
     @classmethod
-    def fetch_prices(cls, ticker: str = "2330.TW", days: int = 60) -> list[float]:
-        """優先透過高速 Yahoo Chart API 抓真實收盤價（附 5 分鐘快取與斷網冷卻）；離線自動生成可重現走勢"""
+    def fetch_prices_with_status(
+        cls, ticker: str = "2330.TW", days: int = 60
+    ) -> tuple[list[float], str | None]:
+        """向 Yahoo Finance 抓取真實歷史收盤價（附 5 分鐘快取）；失敗時明確回傳錯誤，絕不以亂數偽造股價"""
         days = max(2, int(days))
         now = time.monotonic()
         cache_key = (ticker, days)
@@ -182,28 +202,31 @@ class StockAnalyzer:
         with cls._cache_lock:
             cached = cls._price_cache.get(cache_key)
             if cached and (now - cached[0]) < cls._cache_ttl_sec:
-                return list(cached[1])
+                return list(cached[1]), None
             in_cooldown = now < cls._fail_until
 
-        if not in_cooldown and os.getenv("GEMINI_OFFLINE_ONLY", "").strip() != "1":
-            try:
-                result = cls._fetch_yahoo_chart_prices(ticker, days)
-                if len(result) >= 20:
-                    with cls._cache_lock:
-                        cls._price_cache[cache_key] = (time.monotonic(), list(result))
-                    return result
-            except Exception:
-                with cls._cache_lock:
-                    cls._fail_until = time.monotonic() + cls._fail_cooldown_sec
+        if os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
+            return [], "目前為離線模式，未連線至 Yahoo Finance 取得報價"
+        if in_cooldown:
+            return [], "近期連線 Yahoo Finance 失敗（冷卻中），請檢查網路後重試"
 
-        # 離線備援：直接使用股票代號字串當隨機種子，避免字元總和碰撞
-        rng = random.Random(f"stock-seed-{ticker}")
-        base_map = {"2330": 1050.0, "2454": 1300.0, "2317": 210.0, "0050": 195.0, "NVDA": 135.0}
-        base = next((v for k, v in base_map.items() if k in ticker), 220.0)
-        prices = [base]
-        for _ in range(days - 1):
-            change_pct = rng.uniform(-0.024, 0.026)
-            prices.append(round(max(10.0, prices[-1] * (1.0 + change_pct)), 2))
+        try:
+            result = cls._fetch_yahoo_chart_prices(ticker, days)
+            with cls._cache_lock:
+                cls._price_cache[cache_key] = (time.monotonic(), list(result))
+            return result, None
+        except LookupError as exc:
+            # 單一無效代號（例如 NOTAREALSTOCK）不應觸發全域斷網冷卻，避免影響其他正常標的
+            return [], str(exc)
+        except ConnectionError as exc:
+            with cls._cache_lock:
+                cls._fail_until = time.monotonic() + cls._fail_cooldown_sec
+            return [], str(exc)
+
+    @classmethod
+    def fetch_prices(cls, ticker: str = "2330.TW", days: int = 60) -> list[float]:
+        """回傳真實歷史收盤價；若查無代號或離線則回傳空串列 []（不編造假價格）"""
+        prices, _ = cls.fetch_prices_with_status(ticker=ticker, days=days)
         return prices
 
     @staticmethod
@@ -271,11 +294,33 @@ class StockAnalyzer:
         return round(max_profit_pct * 100.0, 2), best_pair[0], best_pair[1]
 
     def analyze_ticker(self, ticker: str, display_name: str = "") -> dict[str, Any]:
-        """整合分析單一標的，直接輸出相容組員 A 儀表板格式的字典"""
+        """整合分析單一標的（資料來源：Yahoo Finance 近 60 日收盤價；失敗時明確回報、不編造數據）"""
         norm_ticker, default_name = self.normalize_ticker(ticker)
         label = (display_name or "").strip() or default_name
+        formatted_name = (
+            f"{label} ({norm_ticker})"
+            if label and label.upper() != norm_ticker.upper()
+            else norm_ticker
+        )
 
-        prices = self.fetch_prices(norm_ticker, days=60)
+        prices, err = self.fetch_prices_with_status(norm_ticker, days=60)
+        if not prices:
+            reason = err or "無法取得歷史收盤價"
+            return {
+                "name": formatted_name,
+                "price": "無法取得報價",
+                "ma": "資料未取得",
+                "advice": f"⚠️ {reason}（不產生模擬價格）",
+                "ok": False,
+                "error": reason,
+                "raw": {
+                    "ticker": norm_ticker,
+                    "ok": False,
+                    "error": reason,
+                    "source": "Yahoo Finance (unavailable)",
+                },
+            }
+
         latest = prices[-1]
         prev = prices[-2] if len(prices) >= 2 else latest
         pct_change = ((latest - prev) / prev * 100.0) if prev else 0.0
@@ -285,36 +330,34 @@ class StockAnalyzer:
         ma5 = ma5_series[-1] if ma5_series else latest
         ma20 = ma20_series[-1] if ma20_series else latest
 
-        seg_tree = MinMaxSegmentTree(prices)
-        low_20, high_20 = seg_tree.query(len(prices) - 20, len(prices) - 1)
+        # 單次 20 日極值直接用內建 min/max 即可（MinMaxSegmentTree 留作大量區間多次查詢用途）
+        recent_20 = prices[-20:]
+        low_20, high_20 = min(recent_20), max(recent_20)
         max_dd, _, _ = self.calc_max_drawdown_dp(prices)
         best_gain, _, _ = self.best_buy_sell_dp(prices)
 
         if ma5 > ma20 and latest >= ma5:
-            trend_label = f"MA5({ma5}) 高於 MA20({ma20}) 多頭"
-            advice = f"最大回撤 {max_dd}% / 偏多續抱"
+            trend_label = f"MA5({ma5}) > MA20({ma20})｜均線偏強"
         elif ma5 < ma20 and latest <= ma5:
-            trend_label = f"MA5({ma5}) 低於 MA20({ma20}) 空頭"
-            advice = f"最大回撤 {max_dd}% / 防禦觀望"
+            trend_label = f"MA5({ma5}) < MA20({ma20})｜均線偏弱"
         else:
-            trend_label = f"MA5({ma5}) 貼近 MA20({ma20}) 盤整"
-            advice = f"20日區間 {low_20}~{high_20} / 區間操作"
+            trend_label = f"MA5({ma5}) ≈ MA20({ma20})｜均線震盪"
 
+        # 明確僅呈現客觀技術指標，不提供買賣投資建議
+        advice = f"60日回撤 {max_dd}%｜20日 {low_20}~{high_20}（僅供指標參考）"
         sign = "+" if pct_change >= 0 else ""
-        formatted_name = (
-            f"{label} ({norm_ticker})"
-            if label and label.upper() != norm_ticker.upper()
-            else norm_ticker
-        )
+
         return {
-            # 對應組員 A 表格的四個欄位
             "name": formatted_name,
             "price": f"{latest:,.2f} ({sign}{pct_change:.2f}%)",
             "ma": trend_label,
             "advice": advice,
-            # 額外結構化數據供 AI 對話與報告引用
+            "ok": True,
+            "error": "",
             "raw": {
                 "ticker": norm_ticker,
+                "ok": True,
+                "source": "Yahoo Finance (1d close)",
                 "latest": latest,
                 "ma5": ma5,
                 "ma20": ma20,

@@ -1,0 +1,203 @@
+================================================================================
+桌面 AI 助手（desktop-ai-assistant）客觀安全性與工程風險健檢報告
+檢查日期：2026-12-18
+檢查原則：僅列出實際核對原始碼與行號後確認存在的問題，不推測、不誇大。
+================================================================================
+
+--------------------------------------------------------------------------------
+一、高風險項目（會直接造成程式閃退、誤動敏感路徑或介面無回應）
+--------------------------------------------------------------------------------
+
+[H1] 啟動階段遇 PermissionError / OSError 會直接閃退（兩處未包異常處理）
+  位置：
+    1) skills/os_organize_files.py : L530（load_persisted_batches）
+       程式碼：if not any(dst.exists() for _, dst in moved_pairs):
+    2) ui/mascot.py : L191（_load_assistant_pixmap）
+       程式碼：if candidate is not None and candidate.is_file():
+  觸發情境：
+    - logs/organize_history.json 記錄的歷史路徑權限受限、位於已拔除的隨身碟或斷線網路磁碟。
+    - 使用者自訂的小助理立繪圖片位於權限被修改或已移除裝置之路徑。
+  實際影響：
+    - main.py 啟動初始化期間拋出未捕獲的 PermissionError / OSError，主視窗都來不及出現即閃退
+      （測試過程中已實際重現 WinError 5 Access is denied）。
+  建議修法：
+    - 在兩處的 exists() / is_file() 檢查外包 try/except OSError，失敗時安全略過該筆或退回內建立繪。
+
+[H2] 檔案整理路徑黑名單過窄，未保護專案子目錄、使用者家目錄與 AppData
+  位置：
+    - skills/os_organize_files.py : L234-L258（_is_protected_path）
+  問題細節：
+    1) 保護本專案只判斷 resolved == project_root，未用 is_relative_to(project_root)，
+       導致專案內的 .venv/、agent/、ui/、core/、.git/ 等子目錄完全沒被攔截。
+    2) 未攔截使用者家目錄本身（C:\Users\<user>）、AppData（Roaming / Local）、.ssh 等敏感目錄。
+    3) Windows 系統前綴判斷硬編碼 if p.startswith("c:")，若系統裝於其他磁碟或非 Windows 環境則失效。
+  實際影響：
+    - 若使用者誤輸入或 LLM 產生錯誤 target_dir，雖然會彈出確認框，但保護層本身不會強制拒絕。
+  建議修法：
+    - 改用 is_relative_to() 封鎖專案整個目錄樹，補上 Path.home() 本身、AppData、.git、.ssh，
+      並改用系統環境變數（SystemRoot / ProgramFiles / ProgramData）動態取得受保護路徑。
+
+[H3] Undo / Redo 在 Qt 主執行緒同步執行磁碟搬移與網路請求，會卡死 UI
+  位置：
+    - agent/worker.py : L1201-L1224（AgentController.handle_undo / handle_redo）
+    - skills/skill_watchlist.py : L135（WatchlistSkill.undo 內部同步呼叫 analyze_watchlist）
+  觸發情境：
+    - 復原／重做大量檔案（或 OneDrive 同步目錄）的搬移。
+    - 復原／重做自選股異動時，同步向 Yahoo Finance 發送多筆 HTTP 請求（單次 timeout 4 秒）。
+  實際影響：
+    - 阻塞 PyQt6 事件迴圈，主視窗與桌面小精靈動畫直接凍住無回應。
+  建議修法：
+    - 將 handle_undo() / handle_redo() 的 invoker 執行改為背景執行緒（或 QThread）＋訊號回傳。
+
+[H4] 檔案整理預覽與實際執行存在時間差（TOCTOU），且未略過 OneDrive 雲端佔位檔
+  位置：
+    - skills/os_organize_files.py : L261-L274（_is_hidden_or_system）
+    - skills/os_organize_files.py : L542-L579（execute 重新呼叫 _plan_moves）
+  問題細節：
+    1) preview() 先掃描一次列出清單給使用者確認，使用者按下「允許」後 execute() 又重新掃一次目錄；
+       中間若產生新檔案，實際搬移的檔案會多於使用者所確認的預覽清單。
+    2) 未檢查 Windows 雲端隨選檔案屬性（FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS / FILE_ATTRIBUTE_OFFLINE），
+       搬移 OneDrive 純雲端檔可能觸發大量下載或 I/O 停滯。
+  建議修法：
+    - 由 preview() 鎖定明確的搬移清單交給同一次 execute() 執行（只搬使用者看過的檔案），
+      並在 Windows 屬性檢查中略過雲端純佔位檔。
+
+
+--------------------------------------------------------------------------------
+二、中風險項目（安全漏洞、資料損毀、日曆解析錯位與執行緒問題）
+--------------------------------------------------------------------------------
+
+[M1] iCal 網址未限制主機（SSRF 風險），且網路回應 resp.read() 皆無大小上限
+  位置：
+    - analytics/google_calendar.py : L320-L329（fetch_today_events_from_ics_url）
+    - skills/skill_google_calendar.py : L36-L38（對話參數傳入 ics_url 直接儲存並抓取）
+    - analytics/news_fetcher.py : L222（_fetch_single_channel）
+    - analytics/stock_analyzer.py : L172（_fetch_yahoo_chart_prices）
+  問題細節：
+    1) ics_url 只檢查是否為 http:// 或 https://，未禁止 localhost / 127.0.0.1 / 私有網段 IP，
+       也未限制僅允許 Google Calendar 或可信網域。
+    2) 所有 urllib.request.urlopen() 皆直接呼叫 resp.read() 沒有位元組上限，
+       若遠端回傳異常超大檔案將導致記憶體暴增（OOM）。
+  建議修法：
+    - 全面改用分段／上限讀取（如 resp.read(MAX_BYTES + 1) 超過即中止）；
+    - 對 ics_url 檢查解析後的 IP，封鎖 loopback / private / link-local 網段。
+
+[M2] AST 離線計算機可被巢狀乘方打爆（CPU／記憶體 DoS）
+  位置：
+    - agent/offline_planner.py : L817-L819（_safe_eval_node）
+  問題細節：
+    - 僅擋住單次 abs(right) > 1000，未限制底數大小與巢狀運算深度。
+    - 輸入如 (999999999 ** 1000) ** 1000 可繞過檢查，算爆 Python 大整數導致背景 AgentWorker 長時間卡死，
+      進而讓對話框因「上一個任務還在執行中」鎖死無法接受新指令。
+  建議修法：
+    - 限制 AST 節點數／深度、限制乘方底數絕對值與估算結果位數上限（如 abs(left) <= 1e6 且 abs(right) <= 100）。
+
+[M3] JSON 檔原地非原子寫入（異常中斷會毀損檔案）＋ 私密 iCal 網址明文落地
+  位置：
+    - analytics/user_store.py : L41-L44（_write）
+    - skills/os_organize_files.py : L472-L475（_write_history_file）
+  問題細節：
+    1) 直接呼叫 write_text() 覆寫原檔；若寫入瞬間閃退或斷電，JSON 會截斷毀損，
+       下次讀取遇到 JSONDecodeError 會靜默回傳空值，導致檔案整理復原紀錄整個遺失。
+    2) Google 日曆 iCal 私密網址內含存取 token，目前以明文存在 logs/user_preferences.json。
+  建議修法：
+    - JSON 寫入一律先寫同目錄暫存檔，flush 後以 os.replace() 原子取代原檔；
+    - 在說明文件中提醒使用者勿外流 logs/user_preferences.json（Windows 上可考慮 DPAPI 保護）。
+
+[M4] Google 日曆 .ics 解析器對真實日曆格式支援不完整，可能漏同步或時間錯位
+  位置：
+    - analytics/google_calendar.py : L177-L307（_parse_ics_dt / _rrule_matches_date / parse_ics_events_for_date）
+    - analytics/google_calendar.py : L333-L353（merge_calendar_events_into_store）
+  問題細節：
+    1) 非 UTC 的 TZID（例如 TZID=America/New_York）會被直接忽略並硬當成台北時間（UTC+8）。
+    2) 不支援 EXDATE（取消單次重複活動）與 RECURRENCE-ID（改期單次重複活動）。
+    3) 重複規則僅實作 DAILY 與 WEEKLY，缺少 MONTHLY 與 YEARLY。
+    4) 跨日活動只看起始日期；全天活動一律固定排在 09:00 佔 60 分鐘。
+    5) merge_calendar_events_into_store 只新增不刪除，在 Google 日曆刪除或改期的活動不會從本機消失。
+  建議修法：
+    - 在文件與介面清楚標註僅支援台北時區單日與每日／每週重複，或進一步補齊 zoneinfo 時區轉換、
+      EXDATE 過濾、MONTHLY/YEARLY 與「先清舊日曆來源項目再重寫」同步策略。
+
+[M5] .env 載入器無鍵名白名單且無條件覆蓋系統環境變數
+  位置：
+    - agent/worker.py : L78-L96（_load_dotenv_if_present）
+  問題細節：
+    - 每次進規劃流程皆重讀 .env，並直接 os.environ[key] = val 覆寫既有環境變數，
+      未限制僅允許 GEMINI_* / GOOGLE_* 鍵名，也不區分是否已有外部傳入的環境變數。
+  建議修法：
+    - 僅允許白名單鍵名（如 GEMINI_API_KEY、GEMINI_MODEL、GEMINI_OFFLINE_ONLY、
+      GOOGLE_GENAI_USE_VERTEXAI、GOOGLE_CALENDAR_ICS_URL），並依需要避免覆蓋外部明確指定值。
+
+[M6] LLM 工具呼叫權限邊界偏寬（多個有外部副作用的工具設為 LOW 風險直接執行）
+  位置：
+    - agent/worker.py : L574-L617
+  問題細節：
+    - 目前僅 organize_files 為 HIGH 風險需彈窗確認；
+      open_app（開啟任意 https 外部網站）、google_calendar（覆寫 ics_url 並發 HTTP 請求、匯出檔案）、
+      optimize_daily_schedule（mode="replace" 整份覆蓋原本行程）皆為 LOW 風險直接執行。
+    - 若發生 Prompt Injection 或模型誤判參數，會直接改變使用者行程或打開非預期網址。
+  建議修法：
+    - 至少對「整份覆蓋行程（mode="replace"）」、「修改 ics_url」與「開啟非白名單網域」加上保護或確認提示。
+
+[M7] 關閉程式時無法中斷阻塞中的 Gemini HTTP 請求
+  位置：
+    - agent/worker.py : L1236-L1242（AgentController.shutdown）
+  問題細節：
+    - 單次 Gemini API timeout 為 12 秒（總備援預算 24 秒），worker.cancel() 無法中斷底層阻塞中的 socket，
+      shutdown() 僅等 worker.wait(3000)（3 秒）就放棄等待，程式結束時可能觸發
+      "QThread: Destroyed while thread is still running" 警告或異常結束。
+  建議修法：
+    - 在關閉程式前關閉底層 HTTP client（若有）或視需要將純網路請求封裝為 daemon thread，
+      避免 QThread 析構時仍在執行。
+
+
+--------------------------------------------------------------------------------
+三、低風險項目（長期維護、記憶體累積與測試覆蓋）
+--------------------------------------------------------------------------------
+
+[L1] 4 支超大單檔（God Class）造成維護困難
+  位置：
+    - ui/mascot.py（1,451 行）
+    - ui/main_window.py（1,377 行）
+    - agent/worker.py（1,247 行）
+    - agent/offline_planner.py（1,015 行）
+  問題細節：
+    - 4 個檔案合計超過 5,000 行，單檔身兼多個職責（例如 worker.py 同時處理 .env、HTTP Client 快取、
+      模型冷卻、雙通道路由、DAG 執行、確認鎖與控制器），日後改動容易牽一髮動全身。
+  建議修法：
+    - 逐步拆出獨立模組（如 gemini_client.py、mascot_renderer.py、各分頁元件 tabs/*.py）。
+
+[L2] 硬編碼實驗性／特定版本模型名單，隨時可能因官方異動 404
+  位置：
+    - agent/worker.py : L102-L112（FALLBACK_GEMINI_MODELS）
+  問題細節：
+    - 寫死 9 支特定版本名（含實驗預覽名），若 Google 下架或改名，首次呼叫會逐一吃 404 延遲直到進冷卻。
+  建議修法：
+    - 將候選清單改為可從環境變數或設定檔覆寫，並定期核對官方穩定模型別名。
+
+[L3] 長時間常駐的聊天氣泡記憶體累積與 explorer /select 逗號路徑邊界
+  位置：
+    - ui/main_window.py : L1251-L1305（append_chat_bubble 無上限新增 QLabel）
+    - ui/calendar_dialog.py : L287-L289（explorer.exe /select,{out_path} 若路徑含逗號會解析錯位）
+  建議修法：
+    - 聊天視窗保留最近 N 筆（例如 150 筆）氣泡元件，超過自動移除最舊者；
+    - /select, 參數加上引號處理或改用 os.startfile(out_path.parent) 避開逗號路徑問題。
+
+[L4] Git 內的自動化測試尚未涵蓋 UI、Worker、真實檔案搬移與日曆解析
+  位置：
+    - 目前 repo 內僅有 test_algorithms.py（演算法、零假資料與 DIP 審計）。
+  建議修法：
+    - 補上 test_integration.py 納入 repo，自動測試 OrganizeFilesSkill（搬移／衝突／重啟復原）、
+      GoogleCalendarSync（.ics 匯出匯入與重複規則）、GoogleCalendarDialog 非同步同步與確認鎖。
+
+
+--------------------------------------------------------------------------------
+四、優先修復建議順序（投入小、效益最大）
+--------------------------------------------------------------------------------
+1. [H1] 補上 os_organize_files.py:L530 與 mascot.py:L191 的 try/except OSError，徹底消除啟動閃退。
+2. [H2 + H4] 強化 OrganizeFilesSkill 保護黑名單（專案子目錄／家目錄／AppData）、鎖定預覽清單防 TOCTOU、
+             並略過 OneDrive 雲端純佔位檔。
+3. [H3] 將 handle_undo() / handle_redo() 搬到背景執行緒執行，消除主執行緒卡頓。
+4. [M1 + M2 + M3 + M5] 加上 resp.read() 大小上限、ics_url 內網 IP 封鎖、AST 乘方底數／深度限制、
+                       JSON 暫存檔原子寫入（os.replace），以及 .env 白名單載入。
+5. [L4] 將核心整合回歸測試收進專案正式測試檔。

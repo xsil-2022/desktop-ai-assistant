@@ -110,7 +110,7 @@ class CircularChatQueue:
 
 
 class InvertedIndex:
-    """倒排索引：支援中英文簡易斷詞（2-gram + 英文單字），快速檢索歷史對話與新聞"""
+    """工作階段倒排索引（記憶體內）：支援中英文 2-gram 切詞，檢索本次執行期間的對話紀錄（關閉程式即清除）"""
 
     def __init__(self):
         self._lock = threading.RLock()
@@ -168,7 +168,7 @@ class InvertedIndex:
 
 
 class MemoryManager:
-    """整合短期對話、快取與長期記憶檢索的統一門面"""
+    """整合本次工作階段之快取、近期對話與倒排檢索（皆存於記憶體內，關閉程式後清除）"""
 
     def __init__(self):
         self.lru_cache = LRUCache(capacity=64)

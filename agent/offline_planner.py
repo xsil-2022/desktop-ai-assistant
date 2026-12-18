@@ -120,7 +120,7 @@ class OfflinePlanner:
             ("雙堆疊", "命令模式", "undo", "redo"),
             "📌 **命令模式（Command Pattern）＋ Undo/Redo 雙堆疊**\n"
             "• 在本系統中位於 `agent/invoker.py`，入棧與出棧皆為 O(1)。\n"
-            "• 每次執行可復原的電腦操作（如整理檔案）都會保存獨立快照，讓你隨時一鍵「復原」或「重做」。",
+            "• 每次執行可復原操作（檔案分類整理、自選股增減、行程修改）都會保存獨立快照，可一鍵「復原」或「重做」。",
         ),
         (
             ("min-heap", "heap", "堆積", "排程"),
@@ -205,7 +205,7 @@ class OfflinePlanner:
         if self._is_status_query(text, lower):
             return {"reply": self._build_status_text(), "tasks": []}
 
-        # 3. 近期對話回顧（環狀佇列）與長期記憶檢索（倒排索引）
+        # 3. 本次工作階段對話回顧（環狀佇列）與關鍵字檢索（記憶體內倒排索引）
         memory_resp = self._handle_memory_query(text)
         if memory_resp is not None:
             return memory_resp
@@ -220,7 +220,7 @@ class OfflinePlanner:
                 "briefing": self.briefing_provider(),
             }
 
-        # 5. 電腦操作、組員 C 股市分析／行程排程與複合 DAG 任務
+        # 5. 基礎桌面操作、股市技術指標／行程排程與複合 DAG 任務
         task_plan = self._build_task_plan(text, lower)
         if task_plan is not None:
             return task_plan
@@ -301,30 +301,28 @@ class OfflinePlanner:
         )
 
         return (
-            "🤖 **桌面 AI 智慧助手 — 離線指令手冊**\n"
+            "🤖 **桌面 AI 智慧助手 — 實際支援功能與指令手冊**\n"
             "\n"
-            "1️⃣ **電腦控制 & 複合 DAG 任務**\n"
-            "  • 幫我整理桌面（整理真實桌面，先預覽清單並自動保留捷徑與系統檔）\n"
-            "  • 只整理桌面圖片、依月份整理桌面、整理下載資料夾、幫我整理桌面再開啟記事本\n"
-            "  • 開啟計算機、開啟記事本和計算機、開啟瀏覽器 https://google.com、搜尋 台積電新聞\n"
+            "1️⃣ **基礎桌面操作 & DAG 複合任務（僅支援以下 4 類本機操作）**\n"
+            "  • 整理桌面／資料夾檔案（先預覽清單、保留捷徑與系統檔，僅支援分類搬移與復原）\n"
+            "  • 開啟記事本、計算機、瀏覽器（限 http/https 網址）\n"
+            "  • 複合範例：幫我整理桌面再開啟記事本\n"
             "2️⃣ **雙堆疊復原 / 重做**\n"
-            "  • 復原 / undo、重做 / redo（或直接點下方快捷按鈕）\n"
-            "3️⃣ **記憶與快取演示**\n"
-            "  • 找一下之前整理資料夾的記憶（倒排索引檢索）\n"
-            "  • 最近對話 / 短期記憶（環狀佇列）、連續輸入同句閒聊可測 LRU Cache\n"
-            "4️⃣ **大數據新聞播報、股市分析與生活行程**\n"
-            "  • 播報今日新聞、抓科技新聞、大數據抓取財經頭條（6 頻道平行抓取＋熱詞＋文字播報稿＋小精靈跑馬燈）\n"
-            "  • 每日簡報（預設追蹤 8 檔台美股＋焦點新聞＋生活化行程表，可在儀表板自由增減自選股）\n"
-            "  • 加入自選股 00878、移除自選股 TSLA、幫我排行程：買咖啡、去健身房、跟朋友吃晚餐\n"
-            "5️⃣ **精靈變身、互動 & 實用小工具**\n"
-            "  • 變身小雞、變身兔兔、變身幽靈、變回小貓、隨機變身（右鍵選單也能切換！）\n"
-            "  • 摸摸頭、餵你吃點心、跳舞賣萌、去巡邏、去睡覺、醒醒、查看狀態 / status\n"
-            "  • 現在幾點、算一下 (1085 + 15) * 2、擲 2 顆骰子、拋硬幣、幫我選 拉麵 還是 咖哩\n"
-            "  • 講個笑話、問我演算法（如：什麼是 DAG / LRU / 線段樹 / TF-IDF / 馬可夫鏈）\n"
+            "  • 復原 / undo、重做 / redo（支援檔案整理跨重啟復原，以及自選股／行程當次復原）\n"
+            "3️⃣ **工作階段記憶體索引（僅存於本次執行記憶體，關閉程式即清除）**\n"
+            "  • 找一下剛才整理資料夾的對話（記憶體內 2-gram 倒排索引）\n"
+            "  • 最近對話（環狀佇列最近 10 筆）、重複同句查詢可觀察 LRU Cache 命中\n"
+            "4️⃣ **Google News RSS 新聞、Yahoo 股市指標與行程排程**\n"
+            "  • 抓取今日新聞／科技新聞（6 個 Google News RSS 頻道去重與詞頻統計，斷網不顯示假新聞）\n"
+            "  • 自選股技術指標（Yahoo Finance 近 60 日收盤價，僅供學習參考、非投資建議，查無代號直接提示失敗）\n"
+            "  • 加入／移除自選股、排定每日行程（支援自選時間與 Google 日曆連動）\n"
+            "5️⃣ **桌面精靈互動 & 內建小工具**\n"
+            "  • 切換外觀（小助理／小貓／兔兔／小雞／幽靈）、摸摸頭、巡邏、睡覺、查看狀態 / status\n"
+            "  • 報時、安全算式計算（ast 白名單）、擲骰子、拋硬幣、隨機選擇\n"
             "\n"
             f"🧩 **目前載入的外掛技能**\n{skill_lines}\n"
             "\n"
-            "💡 若在專案根目錄建立 .env 並設定 GEMINI_API_KEY，將自動啟用 Gemini 自由對話與智慧規劃。"
+            "💡 若在專案根目錄建立 .env 並設定 GEMINI_API_KEY，將啟用 Gemini 對話與工具規劃。"
         )
 
     @staticmethod
@@ -367,9 +365,9 @@ class OfflinePlanner:
             f"• 運作模式：{mode_text}\n"
             f"• 已載入外掛技能（{len(self.registry.list_names())}）：{skill_names}\n"
             f"• 雙堆疊紀錄：Undo Stack = {self.invoker.undo_count} 筆 / Redo Stack = {self.invoker.redo_count} 筆\n"
-            f"• 短期對話環狀佇列：{len(self.memory.short_term)} / {self.memory.short_term.capacity} 筆\n"
-            f"• 長期記憶倒排索引：{self.memory.inverted_index.doc_count} 筆文件 / {self.memory.inverted_index.term_count} 個詞彙\n"
-            f"• LRU Cache 快取：{len(self.memory.lru_cache)} / {self.memory.lru_cache.capacity} 筆"
+            f"• 短期對話環狀佇列（記憶體內）：{len(self.memory.short_term)} / {self.memory.short_term.capacity} 筆\n"
+            f"• 工作階段對話倒排索引（關閉程式即清除）：{self.memory.inverted_index.doc_count} 筆文件 / {self.memory.inverted_index.term_count} 個詞彙\n"
+            f"• LRU Cache 快取（記憶體內）：{len(self.memory.lru_cache)} / {self.memory.lru_cache.capacity} 筆"
         )
 
     # ---------------- 3. 記憶查詢 ----------------
@@ -542,7 +540,7 @@ class OfflinePlanner:
             last_id = t_id
             return {"reply": "好的，馬上幫你處理自選股清單：", "tasks": tasks}
 
-        # (B-3) 大數據每日新聞抓取與播報指令
+        # (B-3) 6 頻道 Google News RSS 新聞抓取與摘要指令
         if self.registry.get("daily_news_broadcast") is not None and any(
             k in text for k in ("新聞", "播報", "頭條", "熱詞", "快報")
         ):
@@ -571,7 +569,7 @@ class OfflinePlanner:
             )
             last_id = t_id
             return {
-                "reply": "好的，馬上用 6 頻道大數據幫你抓取今日新聞並準備播報～",
+                "reply": "好的，馬上從 6 個 Google News RSS 頻道幫你抓取最新新聞～",
                 "tasks": tasks,
             }
 

@@ -18,12 +18,12 @@ class SignalBridge(QObject):
     pet_state_changed = pyqtSignal(str)  # ty: ignore[missing-argument]
     # B -> A：切換精靈外觀型態 ("assistant", "cat", "bunny", "chick", "ghost", "random")
     pet_form_changed = pyqtSignal(str)  # ty: ignore[missing-argument]
-    # B -> A：高風險電腦操作確認請求
+    # B -> A：高風險本機檔案操作確認請求
     request_confirmation = pyqtSignal(str)  # ty: ignore[missing-argument]
 
     # C -> A：每日定時股票與行程簡報完成
     daily_briefing_ready = pyqtSignal(dict)  # ty: ignore[missing-argument]
-    # C -> A：大數據每日新聞抓取與播報稿完成
+    # C -> A：6 頻道 Google News RSS 新聞抓取與摘要完成
     news_broadcast_ready = pyqtSignal(dict)  # ty: ignore[missing-argument]
     # C -> A：每天早上 09:00 定時詢問今日行程（含 Google 日曆自動同步結果）
     morning_schedule_checkin = pyqtSignal(dict)  # ty: ignore[missing-argument]

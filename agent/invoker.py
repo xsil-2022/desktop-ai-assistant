@@ -6,7 +6,7 @@ from core.base_skill import BaseSkill, SkillResult
 
 
 class CommandInvoker:
-    """命令模式執行器：使用執行緒安全的 Undo/Redo 雙堆疊管理可復原的電腦操作（遵循 DIP，由外部注入持久化紀錄與技能工廠）"""
+    """命令模式執行器：使用執行緒安全的 Undo/Redo 雙堆疊管理可復原操作（支援檔案整理、自選股、行程；遵循 DIP 由外部注入持久化紀錄與工廠）"""
 
     def __init__(
         self,
@@ -43,7 +43,7 @@ class CommandInvoker:
     def undo_last(self) -> SkillResult:
         with self._lock:
             if not self._undo_stack:
-                return SkillResult(False, "目前沒有可復原的電腦操作紀錄。")
+                return SkillResult(False, "目前沒有可復原的操作紀錄。")
 
             skill_instance, params = self._undo_stack.pop()
             result = skill_instance.undo()

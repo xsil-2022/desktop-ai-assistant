@@ -125,15 +125,21 @@ class DailyBriefingScheduler(QObject):
         top_news = self.news_analyzer.rank_top_k_tfidf(query=query_terms, top_k=2)
         schedule_rows = self.scheduler_opt.optimize_daily_schedule(self._load_today_tasks())
 
+        ok_count = sum(1 for r in stock_rows if r.get("ok"))
+        stock_status = (
+            f"取得 {ok_count}/{len(stock_rows)} 檔 Yahoo Finance 收盤價（僅供指標參考）"
+            if ok_count > 0
+            else f"⚠️ 0/{len(stock_rows)} 檔無法連線 Yahoo Finance（未產生模擬價格）"
+        )
         headline_text = (
             " ｜ ".join([title for _, title in top_news])
             if top_news
-            else "今日盤面平穩，暫無重大突發快訊"
+            else "無法連線 Google News RSS（未顯示假新聞）"
         )
         now = datetime.now()
         summary = (
-            f"【{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d} 每日情報】"
-            f"追蹤 {len(stock_rows)} 檔自選股｜焦點：{headline_text}"
+            f"【{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d} 每日摘要】"
+            f"{stock_status}｜RSS：{headline_text}"
         )
         return {
             "summary": summary,
@@ -142,7 +148,7 @@ class DailyBriefingScheduler(QObject):
         }
 
     def trigger_now(self) -> dict[str, Any]:
-        """同步產出今日簡報與大數據新聞播報並推播至儀表板（適用於背景執行緒或測試）"""
+        """同步產出今日摘要與 6 頻道 Google News RSS 新聞並推播至儀表板（適用於背景執行緒或測試）"""
         payload = self.build_briefing_payload()
         news_payload = self.news_analyzer.build_daily_broadcast(top_k=15)
         if not self._stopped:
@@ -159,7 +165,7 @@ class DailyBriefingScheduler(QObject):
         auto_ticker: bool = False,
         force_refresh: bool = False,
     ):
-        """非阻塞觸發：在背景執行緒多頻道抓取大數據每日新聞並推送至新聞播報分頁"""
+        """非阻塞觸發：在背景執行緒抓取 6 頻道 Google News RSS 並推送至新聞分頁"""
         if not self._news_lock.acquire(blocking=False):
             return
 
@@ -174,14 +180,14 @@ class DailyBriefingScheduler(QObject):
                     top_k=top_k,
                     force_refresh=force_refresh,
                 )
-                news_payload["auto_ticker"] = auto_ticker
+                news_payload["auto_ticker"] = auto_ticker and bool(news_payload.get("is_live"))
                 news_payload["switch_tab"] = True
                 if not self._stopped:
                     self.signals.news_broadcast_ready.emit(news_payload)
             finally:
                 self._news_lock.release()
 
-        threading.Thread(target=_worker, name="BigDataNewsThread", daemon=True).start()
+        threading.Thread(target=_worker, name="RssNewsFetchThread", daemon=True).start()
 
     def trigger_async(self):
         """非阻塞觸發：在背景執行緒執行股市與 RSS 抓取，完全不卡頓畫面"""

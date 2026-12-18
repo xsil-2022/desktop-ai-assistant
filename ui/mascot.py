@@ -486,9 +486,9 @@ class MascotWidget(QWidget):
             "QMenu::item:selected { background-color: #89B4FA; color: #11111B; }"
             "QMenu::separator { height: 1px; background: #313244; margin: 4px 8px; }"
         )
-        open_act = menu.addAction("💬 開啟 AI 控制台")
-        brief_act = menu.addAction("📊 立即產出每日情報簡報")
-        news_act = menu.addAction("📰 立即播報每日大數據新聞")
+        open_act = menu.addAction("💬 開啟主視窗")
+        brief_act = menu.addAction("📊 立即更新每日摘要（股市指標與行程）")
+        news_act = menu.addAction("📰 立即抓取 Google News RSS 新聞")
         checkin_act = menu.addAction("☀️ 立即測試 09:00 每日行程詢問")
         menu.addSeparator()
 

@@ -11,11 +11,11 @@ from PyQt6.QtWidgets import (
 
 
 class ConfirmDialog(QDialog):
-    """高風險電腦操作確認視窗（支援大量檔案預覽捲動顯示）"""
+    """高風險本機檔案操作確認視窗（目前用於資料夾分類整理前之 Dry-Run 預覽確認）"""
 
     def __init__(self, warning_text: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("AI 電腦操作安全確認")
+        self.setWindowTitle("高風險本機檔案操作確認")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.setMinimumWidth(480)
         self.setMaximumHeight(540)

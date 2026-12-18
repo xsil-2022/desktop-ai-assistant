@@ -351,8 +351,8 @@ class MainWindow(QMainWindow):
         quick_layout = QHBoxLayout()
         quick_layout.setSpacing(8)
         quick_cmds = [
-            ("📰 今日新聞", "幫我用大數據抓取並播報今日焦點新聞"),
-            ("📈 股市簡報", "幫我產出今日股市簡報並聊聊重點"),
+            ("📰 RSS 新聞", "幫我抓取今日 Google News RSS 新聞"),
+            ("📈 股市指標", "幫我更新自選股技術指標摘要"),
             ("📅 匯報行程", "幫我匯報今天的行程"),
             ("🗂️ 整理桌面", "幫我整理桌面"),
             ("↩️ 復原", "__UNDO__"),
@@ -401,12 +401,12 @@ class MainWindow(QMainWindow):
         banner_row = QHBoxLayout()
         banner_row.setSpacing(8)
         self.briefing_summary = QLabel(
-            "✨ 點右側「立即更新簡報」即可平行抓取所有自選股最新行情、均線與最大回撤分析！"
+            "📈 資料來源：Yahoo Finance 近 60 日收盤價（僅供技術指標觀察，非投資建議；查無代號或斷網將明確提示失敗，不產生假股價）"
         )
         self.briefing_summary.setObjectName("BriefingBanner")
         self.briefing_summary.setWordWrap(True)
 
-        refresh_btn = QPushButton("🔄 立即更新簡報")
+        refresh_btn = QPushButton("🔄 更新報價與指標")
         refresh_btn.setObjectName("PrimaryBtn")
         refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_btn.clicked.connect(self._trigger_manual_briefing)
@@ -416,7 +416,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(banner_row)
 
         # ---- 自選股管理列 ----
-        stock_title = QLabel("📈 自選股即時技術指標（可自由增減追蹤標的）")
+        stock_title = QLabel("📈 自選股技術指標觀察（可自由增減 Yahoo Finance 追蹤標的）")
         stock_title.setObjectName("SectionTitle")
         layout.addWidget(stock_title)
 
@@ -449,7 +449,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(watchlist_bar)
 
         self.stock_table = self._create_table(
-            ["標的名稱", "現價 / 漲跌", "滑動均線 (MA5/MA20)", "最大回撤 / 建議"],
+            [
+                "標的名稱",
+                "收盤價 / 漲跌",
+                "滑動均線 (MA5/MA20)",
+                "最大回撤 / 區間觀察（非投資建議）",
+            ],
             row_height=40,
         )
         layout.addWidget(self.stock_table, 1)
@@ -575,7 +580,7 @@ class MainWindow(QMainWindow):
     def _build_news_tab(self) -> QWidget:
         tab, layout = self._create_tab_page()
 
-        # 控制列：頻道篩選 + 關鍵字搜尋 + 大數據抓取 + 小精靈跑馬燈 / 停止
+        # 控制列：頻道篩選 + 關鍵字搜尋 + 抓取 6 頻道 Google News RSS + 小精靈跑馬燈 / 停止
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
 
@@ -586,13 +591,13 @@ class MainWindow(QMainWindow):
 
         self.news_query_input = QLineEdit()
         self.news_query_input.setPlaceholderText(
-            "輸入關鍵字篩選大數據新聞（如：AI、台積電、美股、天氣）..."
+            "輸入關鍵字篩選 Google News RSS 新聞（如：AI、台積電、美股、天氣）..."
         )
         self.news_query_input.returnPressed.connect(
             lambda: self._trigger_news_fetch(auto_ticker=False, force_refresh=False)
         )
 
-        fetch_btn = QPushButton("📡 大數據抓取")
+        fetch_btn = QPushButton("📡 抓取 RSS 新聞")
         fetch_btn.setObjectName("PrimaryBtn")
         fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         fetch_btn.clicked.connect(
@@ -616,17 +621,17 @@ class MainWindow(QMainWindow):
         ctrl_row.addWidget(stop_btn)
         layout.addLayout(ctrl_row)
 
-        # 大數據抓取統計與熱詞排行卡片
+        # RSS 抓取統計與高頻關鍵字卡片
         self.news_stats_label = QLabel(
-            "📡 點「大數據抓取」同步掃描 6 大新聞頻道（頭條／台灣／財經／科技／國際／生活），自動去重與挖掘今日熱詞！"
+            "📡 點「抓取 RSS 新聞」平行讀取 6 個 Google News RSS 頻道（頭條／台灣／財經／科技／國際／生活），並做標題去重與詞頻統計（離線不顯示假新聞）。"
         )
         self.news_stats_label.setObjectName("BriefingBanner")
         self.news_stats_label.setWordWrap(True)
         layout.addWidget(self.news_stats_label)
 
-        # 主播播報稿區
+        # 文字摘要區
         script_title = QLabel(
-            "📰 AI 主播每日新聞文字播報稿（按「小精靈跑馬燈」可讓桌面小精靈輪播頭條）"
+            "📰 Google News RSS 文字摘要稿（按「小精靈跑馬燈」可讓桌面小精靈輪播頭條）"
         )
         script_title.setObjectName("SectionTitle")
         layout.addWidget(script_title)
@@ -636,12 +641,12 @@ class MainWindow(QMainWindow):
         self.news_script_box.setReadOnly(True)
         self.news_script_box.setMaximumHeight(125)
         self.news_script_box.setPlaceholderText(
-            "按下「📡 大數據抓取」或對 AI 說「播報今日新聞」後，這裡會自動生成主播播報稿..."
+            "按下「📡 抓取 RSS 新聞」或對 AI 說「抓今日新聞」後，這裡會顯示 6 頻道 Google News RSS 摘要..."
         )
         layout.addWidget(self.news_script_box)
 
-        # 精選大數據新聞排行榜表格
-        list_title = QLabel("🔥 大數據去重與熱度精選新聞（雙擊任一列直接用瀏覽器開啟原文）")
+        # 去重後新聞列表表格
+        list_title = QLabel("🔥 Google News RSS 去重與熱度清單（雙擊任一列直接用瀏覽器開啟原文）")
         list_title.setObjectName("SectionTitle")
         layout.addWidget(list_title)
 
@@ -1022,11 +1027,13 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.quit()
 
-    # ---------------- 大數據新聞抓取與小精靈跑馬燈播報 ----------------
+    # ---------------- 6 頻道 Google News RSS 抓取與小精靈跑馬燈 ----------------
     def _trigger_news_fetch(self, auto_ticker: bool = False, force_refresh: bool = False):
         category = str(self.news_category_box.currentData() or "全部")
         query = self.news_query_input.text().strip()
-        self.news_stats_label.setText("⏳ 正在平行抓取 6 大頻道即時新聞並進行去重與熱詞分析...")
+        self.news_stats_label.setText(
+            "⏳ 正在平行抓取 6 個 Google News RSS 頻道並做標題去重與關鍵字統計..."
+        )
         if self.daily_cron is not None:
             self.daily_cron.trigger_news_async(
                 category=category,
@@ -1039,7 +1046,7 @@ class MainWindow(QMainWindow):
             payload = NewsAnalyzer().build_daily_broadcast(
                 category=category, query=query, top_k=15, force_refresh=force_refresh
             )
-            payload["auto_ticker"] = auto_ticker
+            payload["auto_ticker"] = auto_ticker and bool(payload.get("is_live"))
             payload["switch_tab"] = True
             self._on_news_broadcast_ready(payload)
 
@@ -1048,12 +1055,21 @@ class MainWindow(QMainWindow):
         total = data.get("total_scraped", 0)
         unique = data.get("unique_count", 0)
         ts = data.get("timestamp", "")
-        hot_kws = data.get("hot_keywords", [])
-        hot_str = "  ".join([f"#{w}({c})" for w, c in hot_kws[:7]]) or "暫無熱詞"
-        self.news_stats_label.setText(
-            f"📊 【{ts} 大數據彙整】6 頻道共抓取 {total} 則 → 語意去重 {unique} 則獨立焦點\n"
-            f"🔥 今日熱詞排行：{hot_str}"
-        )
+        is_live = data.get("is_live", bool(data.get("articles")))
+        err_msg = str(data.get("error") or "")
+
+        if not is_live:
+            self.news_stats_label.setText(
+                f"⚠️ 【{ts} Google News RSS 抓取失敗】{err_msg or '無法連線至 Google News RSS。'}\n"
+                "（系統未顯示寫死的假新聞，請檢查網路連線後重試。）"
+            )
+        else:
+            hot_kws = data.get("hot_keywords", [])
+            hot_str = "  ".join([f"#{w}({c})" for w, c in hot_kws[:7]]) or "暫無高頻詞"
+            self.news_stats_label.setText(
+                f"📊 【{ts} Google News RSS】6 頻道共抓取 {total} 則 → 標題去重 {unique} 則獨立新聞\n"
+                f"🔥 高頻關鍵字：{hot_str}"
+            )
 
         script = str(data.get("broadcast_script", ""))
         self.news_script_box.setPlainText(script)
@@ -1080,10 +1096,12 @@ class MainWindow(QMainWindow):
         if data.get("switch_tab"):
             self.tabs.setCurrentIndex(3)
 
-        if data.get("auto_ticker") or data.get("auto_speak"):
+        if not is_live or not articles:
+            self.mascot.set_state("idle", "目前無法連線抓 RSS 新聞喔 ⚠️")
+        elif data.get("auto_ticker") or data.get("auto_speak"):
             self._start_mascot_ticker(data)
         else:
-            self.mascot.set_state("happy", f"抓完 {total} 則新聞囉！📰")
+            self.mascot.set_state("happy", f"已抓取 {total} 則 RSS 新聞 📰")
 
     def _open_news_tab(self):
         self.tabs.setCurrentIndex(3)

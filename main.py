@@ -38,7 +38,7 @@ def main():
     signals = SignalBridge()
     mascot = MascotWidget(initial_form=PetForm.ASSISTANT)
 
-    # 組員 C：每日定時股市技術分析、大數據新聞、Min-Heap 智慧排程與 09:00 行程詢問引擎
+    # 組員 C：每日定時 Yahoo 股市指標、Google News RSS 聚合、Min-Heap 排程與 09:00 行程詢問引擎
     daily_cron = DailyBriefingScheduler(
         signals=signals,
         run_hour=8,

@@ -7,8 +7,8 @@ from core.base_skill import BaseSkill, RiskLevel, SkillResult
 class DailyNewsBroadcastSkill(BaseSkill):
     name = "daily_news_broadcast"
     description = (
-        "多頻道大數據平行抓取每日新聞（頭條、台灣、全球財經、科技、國際、生活），"
-        "自動語意去重與熱詞挖掘，產生主播文字播報稿並可啟動小精靈頭條跑馬燈"
+        "從 6 個 Google News RSS 頻道（頭條、台灣、全球財經、科技、國際、生活）平行抓取新聞，"
+        "做標題去重與關鍵字詞頻統計，產生摘要稿並可開啟小精靈頭條跑馬燈（斷網不顯示假新聞）"
     )
     risk_level = RiskLevel.LOW
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -63,8 +63,16 @@ class DailyNewsBroadcastSkill(BaseSkill):
             top_k=top_k,
             force_refresh=force_refresh,
         )
-        payload["auto_ticker"] = ticker
+        if not payload.get("is_live"):
+            payload["auto_ticker"] = False
+            err = payload.get("error") or "無法連線至 Google News RSS"
+            return SkillResult(
+                False,
+                f"⚠️ 無法取得 Google News RSS 即時新聞：{err}\n（系統不會顯示寫死的假新聞，請確認網路後重試。）",
+                data={"news_broadcast": payload},
+            )
 
+        payload["auto_ticker"] = ticker
         hot_str = "、".join([f"#{w}({c})" for w, c in payload["hot_keywords"][:5]]) or "無"
         top_lines = "\n".join(
             [
@@ -74,8 +82,8 @@ class DailyNewsBroadcastSkill(BaseSkill):
         )
         ticker_note = "\n📺 已同步為你開啟小精靈頭條跑馬燈！" if ticker else ""
         msg = (
-            f"📰 **大數據每日新聞抓取完成**（共彙整 {payload['total_scraped']} 則 → 去重 {payload['unique_count']} 則）\n"
-            f"🔥 今日熱詞：{hot_str}\n"
+            f"📰 **Google News RSS 每日新聞抓取完成**（6 頻道共 {payload['total_scraped']} 則 → 去重 {payload['unique_count']} 則）\n"
+            f"🔥 高頻關鍵字：{hot_str}\n"
             f"📌 精選焦點（完整清單已更新至「新聞播報」分頁）：\n{top_lines}{ticker_note}"
         )
         return SkillResult(True, msg, data={"news_broadcast": payload})

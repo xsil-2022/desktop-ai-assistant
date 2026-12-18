@@ -27,7 +27,7 @@ class NewsArticle:
 
 
 class NewsAnalyzer:
-    """多頻道平行大數據新聞引擎：6 頻道 RSS 抓取 + Jaccard 去重熱度統計 + 熱詞挖掘 + TF-IDF 排序"""
+    """6 頻道 Google News RSS 新聞聚合引擎：RSS 平行抓取 + 倒排索引 Jaccard 去重 + 熱詞統計 + TF-IDF 排序"""
 
     CHANNEL_FEEDS: ClassVar[dict[str, str]] = {
         "頭條焦點": "https://news.google.com/rss?hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
@@ -106,89 +106,15 @@ class NewsAnalyzer:
         "setn",
     }
 
-    FALLBACK_ARTICLES: ClassVar[list[dict[str, str]]] = [
-        {
-            "category": "全球財經",
-            "source": "財經快訊",
-            "title": "台積電先進製程產能滿載，AI 伺服器晶片需求帶動半導體供應鏈上揚",
-        },
-        {
-            "category": "全球財經",
-            "source": "國際金融",
-            "title": "美國聯準會釋出最新利率政策訊號，市場關注通膨降溫與降息節奏",
-        },
-        {
-            "category": "科技趨勢",
-            "source": "科技新報",
-            "title": "全球科技巨頭擴大 AI 資料中心資本支出，台灣硬體代工與散熱族群受惠",
-        },
-        {
-            "category": "科技趨勢",
-            "source": "數位時代",
-            "title": "新一代生成式 AI 代理人落地桌面端，帶動個人工作流自動化風潮",
-        },
-        {
-            "category": "頭條焦點",
-            "source": "焦點日報",
-            "title": "全台各地日夜溫差擴大，氣象專家提醒早出晚歸注意保暖與降雨變化",
-        },
-        {
-            "category": "頭條焦點",
-            "source": "即時新聞",
-            "title": "高鐵與台鐵研議連假疏運加開班次，線上訂票系統同步優化分流",
-        },
-        {
-            "category": "台灣在地",
-            "source": "生活日報",
-            "title": "雙北捷運多條延伸線工程進度超前，通勤族期待舒緩尖峰車潮",
-        },
-        {
-            "category": "台灣在地",
-            "source": "財經日報",
-            "title": "台灣半導體與綠能產業徵才開跑，跨域人才薪資創近年新高",
-        },
-        {
-            "category": "國際局勢",
-            "source": "國際觀察",
-            "title": "國際地緣政治局勢牽動航運運價，能源與原物料價格出現短線波動",
-        },
-        {
-            "category": "國際局勢",
-            "source": "歐洲財經",
-            "title": "歐元區製造業採購經理人指數小幅回溫，出口導向企業展望穩健",
-        },
-        {
-            "category": "全球財經",
-            "source": "匯市焦點",
-            "title": "日圓匯率震盪加劇，亞洲主要股市外資動向呈現科技與防禦類股輪動",
-        },
-        {
-            "category": "生活健康",
-            "source": "健康百科",
-            "title": "營養師分享久坐上班族護眼與伸展指南，每小時起身五分鐘最有效",
-        },
-        {
-            "category": "生活健康",
-            "source": "生活風格",
-            "title": "咖啡因攝取黃金時段解析，下午兩點前飲用有助兼顧專注與睡眠品質",
-        },
-        {
-            "category": "科技趨勢",
-            "source": "資安觀察",
-            "title": "雲端與個人裝置零信任防護升溫，雙重驗證與金鑰管理成標準配備",
-        },
-    ]
-
-    FALLBACK_NEWS: ClassVar[list[str]] = [item["title"] for item in FALLBACK_ARTICLES]
-
     _cache_lock: ClassVar[threading.RLock] = threading.RLock()
     _cached_corpus: ClassVar[list[NewsArticle]] = []
     _cached_raw_count: ClassVar[int] = 0
     _cached_cat_counts: ClassVar[dict[str, int]] = {}
     _cache_timestamp: float = 0.0
-    _cache_ttl_sec: float = 300.0  # 5 分鐘大數據語料快取
+    _cache_ttl_sec: float = 300.0  # 5 分鐘 RSS 語料快取
     _fail_until: float = 0.0
     _fail_cooldown_sec: float = 60.0
+    _last_error: ClassVar[str] = ""
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
@@ -286,7 +212,7 @@ class NewsAnalyzer:
     def fetch_big_data_corpus(
         self, per_channel_limit: int = 40, force_refresh: bool = False
     ) -> tuple[list[NewsArticle], int, dict[str, int]]:
-        """6 頻道多執行緒平行抓取大數據新聞語料，自動去重並快取 5 分鐘"""
+        """6 個 Google News RSS 頻道多執行緒平行抓取，去重後快取 5 分鐘；失敗時回傳空清單而不顯示假新聞"""
         now = time.monotonic()
         with self._cache_lock:
             if (
@@ -294,6 +220,7 @@ class NewsAnalyzer:
                 and self._cached_corpus
                 and (now - self._cache_timestamp) < self._cache_ttl_sec
             ):
+                NewsAnalyzer._last_error = ""
                 return (
                     [NewsArticle(**a.to_dict()) for a in self._cached_corpus],
                     self._cached_raw_count,
@@ -301,8 +228,16 @@ class NewsAnalyzer:
                 )
             in_cooldown = not force_refresh and now < self._fail_until
 
-        if in_cooldown or os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
-            return self._fallback_corpus()
+        if os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
+            with self._cache_lock:
+                NewsAnalyzer._last_error = "目前為離線模式，未連線抓取 Google News RSS。"
+            return [], 0, {}
+        if in_cooldown:
+            with self._cache_lock:
+                NewsAnalyzer._last_error = (
+                    "近期無法連線至 Google News RSS（冷卻中），請檢查網路後重試。"
+                )
+            return [], 0, {}
 
         all_raw: list[NewsArticle] = []
         cat_counts: dict[str, int] = {}
@@ -323,7 +258,10 @@ class NewsAnalyzer:
         if not all_raw:
             with self._cache_lock:
                 NewsAnalyzer._fail_until = time.monotonic() + self._fail_cooldown_sec
-            return self._fallback_corpus()
+                NewsAnalyzer._last_error = (
+                    "無法連線至 Google News RSS（6 個頻道皆抓取失敗，請檢查網路狀態）。"
+                )
+            return [], 0, {}
 
         unique_articles = self._deduplicate_and_score_heat(all_raw)
         raw_total = len(all_raw)
@@ -333,25 +271,12 @@ class NewsAnalyzer:
             NewsAnalyzer._cached_raw_count = raw_total
             NewsAnalyzer._cached_cat_counts = dict(cat_counts)
             NewsAnalyzer._cache_timestamp = time.monotonic()
+            NewsAnalyzer._last_error = ""
 
         return unique_articles, raw_total, cat_counts
 
-    @classmethod
-    def _fallback_corpus(cls) -> tuple[list[NewsArticle], int, dict[str, int]]:
-        articles = [
-            NewsArticle(
-                title=item["title"],
-                source=item["source"],
-                category=item["category"],
-                heat=2 if i < 3 else 1,
-            )
-            for i, item in enumerate(cls.FALLBACK_ARTICLES)
-        ]
-        cat_counts: dict[str, int] = Counter(a.category for a in articles)
-        return articles, len(articles), dict(cat_counts)
-
     def fetch_headlines(self, limit: int = 15, force_refresh: bool = False) -> list[str]:
-        """相容舊介面：回傳精選新聞標題清單"""
+        """相容舊介面：回傳真實抓取到的新聞標題清單（離線或失敗時回傳 []）"""
         articles, _, _ = self.fetch_big_data_corpus(force_refresh=force_refresh)
         return [a.title for a in articles[:limit]]
 
@@ -359,7 +284,7 @@ class NewsAnalyzer:
     def extract_hot_keywords(
         cls, articles: list[NewsArticle], top_k: int = 8
     ) -> list[tuple[str, int]]:
-        """大數據熱詞探勘：統計所有新聞中出現頻率最高的關鍵詞與科技／財經英文代號"""
+        """RSS 標題詞頻統計：找出出現頻率最高的中文 2~3 字詞組與英文代號"""
         doc_freq: Counter[str] = Counter()
         for art in articles:
             terms: set[str] = set()
@@ -459,14 +384,14 @@ class NewsAnalyzer:
         kw_str = "、".join([w for w, _ in hot_keywords[:5]]) if hot_keywords else "財經與科技動態"
 
         lines = [
-            f"各位{greeting}！今天是 {now.month} 月 {now.day} 日，歡迎收看 AI 大數據每日新聞播報。",
-            f"本次同步彙整 6 大新聞頻道共 {total_scraped} 則即時快訊，經語意去重精選出 {unique_count} 則獨立焦點；今天討論度最高的關鍵字是：{kw_str}。",
-            f"以下為你播報本日{scope}精選焦點：",
+            f"各位{greeting}！今天是 {now.month} 月 {now.day} 日，以下是 6 頻道 Google News RSS 新聞整理。",
+            f"本次從 6 個 Google News RSS 頻道彙整共 {total_scraped} 則快訊，經標題去重精選出 {unique_count} 則獨立新聞；高頻關鍵字：{kw_str}。",
+            f"以下為本日{scope}精選焦點：",
         ]
         for idx, art in enumerate(articles[:6], 1):
-            heat_tag = f"（跨 {art.heat} 頻道熱議）" if art.heat >= 2 else ""
+            heat_tag = f"（跨 {art.heat} 頻道出現）" if art.heat >= 2 else ""
             lines.append(f"第 {idx} 則【{art.category}】：{art.title}{heat_tag}。")
-        lines.append("以上就是今天的精選新聞播報，祝你今天順心愉快！")
+        lines.append("以上為本次 RSS 新聞摘要（雙擊下方表格可開原文閱讀）。")
         return "\n".join(lines)
 
     def build_daily_broadcast(
@@ -476,28 +401,42 @@ class NewsAnalyzer:
         top_k: int = 12,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """建立完整的大數據每日新聞分析與主播播報封包"""
+        """建立 6 頻道 Google News RSS 新聞整理封包；抓取失敗時誠實回報、不顯示寫死的假新聞"""
         articles, total_scraped, cat_counts = self.fetch_big_data_corpus(
             force_refresh=force_refresh
         )
-        hot_keywords = self.extract_hot_keywords(articles, top_k=8)
+        now = datetime.now()
+        ts = f"{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d}"
+        cat_clean = (category or "全部").strip() or "全部"
+        q_clean = (query or "").strip()
 
-        cat_clean = (category or "全部").strip()
-        if cat_clean and cat_clean != "全部":
+        if not articles:
+            with self._cache_lock:
+                err_msg = self._last_error or "無法連線至 Google News RSS。"
+            return {
+                "timestamp": ts,
+                "category": cat_clean,
+                "query": q_clean,
+                "is_live": False,
+                "error": err_msg,
+                "total_scraped": 0,
+                "unique_count": 0,
+                "category_counts": {},
+                "hot_keywords": [],
+                "articles": [],
+                "broadcast_script": (
+                    f"⚠️ {err_msg}\n（系統已禁止顯示寫死的假新聞，請確認網路連線後重新抓取 RSS。）"
+                ),
+            }
+
+        hot_keywords = self.extract_hot_keywords(articles, top_k=8)
+        if cat_clean != "全部":
             filtered = [a for a in articles if a.category == cat_clean]
         else:
             filtered = list(articles)
-            cat_clean = "全部"
 
-        q_clean = (query or "").strip()
-        if q_clean:
-            ranked = self._score_articles_tfidf(filtered, q_clean)
-        else:
-            # 未指定查詢時，優先呈現熱度最高且多元分類均衡的焦點新聞
-            ranked = self._score_articles_tfidf(filtered, "")
-
+        ranked = self._score_articles_tfidf(filtered, q_clean)
         selected = ranked[: max(1, int(top_k))]
-        now = datetime.now()
         script = self._build_anchor_script(
             articles=selected,
             total_scraped=total_scraped,
@@ -506,9 +445,11 @@ class NewsAnalyzer:
             category=cat_clean,
         )
         return {
-            "timestamp": f"{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d}",
+            "timestamp": ts,
             "category": cat_clean,
             "query": q_clean,
+            "is_live": True,
+            "error": "",
             "total_scraped": total_scraped,
             "unique_count": len(articles),
             "category_counts": cat_counts,

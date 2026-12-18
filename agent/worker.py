@@ -1065,7 +1065,7 @@ class AgentWorker(QThread):
 - 【重要】單純聊天、閒聊、問知識、分享心情、吐苦水或詢問自我成長／生活建議時，tasks 必須保持空陣列 []，千萬不要擅自呼叫行程表或其他工具！把溫暖且有幫助的回答直接寫在 reply 即可。
 - 只有在使用者「明確要求」執行功能時才填入 tasks：
   • 要新增／移除／查看關注股票或嫌簡報股票太少時 → manage_watchlist。
-  • 要看今日新聞、大數據抓新聞、新聞播報或熱詞排行時 → daily_news_broadcast（可設 ticker: true 啟動小精靈跑馬燈）。
+  • 要看今日新聞、抓取 Google News RSS 新聞或關鍵字新聞時 → daily_news_broadcast（可設 ticker: true 啟動小精靈跑馬燈）。
   • 行程規則（嚴格遵守，絕不可隨意覆蓋使用者排好的行程！）：
     - 使用者只是「匯報／查看／問今天有什麼行程」→ tasks 留空 [] 直接依上方已存行程表回答，或呼叫 optimize_daily_schedule 且 mode="view"（絕對不要填 custom_tasks！）。
     - 使用者說要「新增／加入某件待辦」→ 呼叫 optimize_daily_schedule 且 mode="append"，只放新增項目並保留原本行程（有指定時間就填 start_time 如 "14:30"）。

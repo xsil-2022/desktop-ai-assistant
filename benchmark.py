@@ -162,8 +162,8 @@ def bench_segment_tree() -> BenchmarkPanel:
 
     ratio = naive_ms[-1] / max(seg_ms[-1], 0.001)
     return BenchmarkPanel(
-        title="1. 線段樹區間極值（500 次查詢）",
-        subtitle="MinMaxSegmentTree O(log N) vs 暴力切片 O(N)",
+        title="1. 線段樹多區間極值（500 次查詢）",
+        subtitle="高頻多次查詢對照：O(log N) vs 單次 min/max O(N)",
         x_label="歷史天數 N",
         x_values=ns,
         series=[
@@ -310,9 +310,9 @@ def bench_news_dedup() -> BenchmarkPanel:
 
     ratio = naive_ms[-1] / max(fast_ms[-1], 0.001)
     return BenchmarkPanel(
-        title="4. 大數據新聞去重（倒排索引）",
+        title="4. RSS 新聞標題去重（倒排索引）",
         subtitle="倒排索引候選近 O(N) vs 全對比 O(N²)",
-        x_label="原始新聞數 N",
+        x_label="原始標題數 N",
         x_values=ns,
         series=[
             SeriesData("倒排索引去重 近O(N)", fast_ms, "#2563EB"),
@@ -482,7 +482,7 @@ def render_benchmark_chart(panels: list[BenchmarkPanel], output_path: Path) -> P
     p.drawText(
         QRectF(40, 22, width - 80, 44),
         Qt.AlignmentFlag.AlignCenter,
-        "桌面 AI 智慧助手 — 核心演算法時間複雜度實測報告（Python 3.13）",
+        "桌面 AI 助手 — 核心演算法時間複雜度實測報告（Python 3.13）",
     )
     p.setPen(QColor("#475569"))
     p.setFont(QFont(font_family, 11))
