@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -220,10 +221,18 @@ class AgentWorker(QThread):
         "時間",
         "日期",
         "幾號",
+        "幾月",
+        "幾年",
+        "現在",
+        "今天",
+        "明天",
+        "昨天",
         "星期",
         "禮拜",
         "time",
         "date",
+        "now",
+        "today",
         "巡邏",
         "散步",
         "睡覺",
@@ -957,6 +966,22 @@ class AgentWorker(QThread):
         ]
         return recent_chat, recalled
 
+    @staticmethod
+    def _format_local_clock() -> str:
+        """讀取本機電腦即時系統時間與時區，確保 Gemini 隨時掌握正確的電腦時間"""
+        now = datetime.now().astimezone()
+        weekdays = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+        utc_offset = now.strftime("%z")
+        tz_label = (
+            f"UTC{utc_offset[:3]}:{utc_offset[3:]}"
+            if len(utc_offset) == 5
+            else (now.tzname() or "本機時區")
+        )
+        return (
+            f"{now.year}-{now.month:02d}-{now.day:02d}（{weekdays[now.weekday()]}）"
+            f"{now.hour:02d}:{now.minute:02d}:{now.second:02d}（{tz_label}）"
+        )
+
     def _call_gemini_direct_chat(
         self,
         api_key: str,
@@ -973,19 +998,22 @@ class AgentWorker(QThread):
             raise RuntimeError("google-genai 尚未安裝")
 
         recent_chat, recalled = self._build_memory_context(prompt)
+        local_clock = self._format_local_clock()
         note_block = (
             f"\n補充說明（不要照念錯誤碼，請自然銜接並直接給使用者有幫助的替代解法或解答）：{context_note}"
             if context_note
             else ""
         )
         chat_prompt = (
-            "你是一個住在使用者桌面右下角的全能「桌面 AI 小精靈夥伴」。\n"
+            "你是一個住在使用者桌面右下角的「桌面 AI 小精靈夥伴」。\n"
+            f"本機電腦目前真實時間：{local_clock}\n"
             "個性與回覆原則：\n"
             "- 用自然、親切、有溫度的繁體中文直接回答，像聰明又靠得住的台灣朋友，絕不要官腔或報程式內部術語。\n"
+            "- 凡是涉及現在幾點、今天幾號、星期幾、距離某時間還有多久或目前行程進度，一律直接依據上方提供的「本機電腦目前真實時間」回答，絕對不要說你讀不到電腦時間。\n"
             "- 無論使用者問什麼問題（生活煩惱、知識科普、學習解題、寫作翻譯、程式除錯、美食旅遊或閒聊），都直接給出具體、有幫助且易讀的解答。\n"
             "- 適度使用條列重點與少量表情符號，不要回傳 JSON。\n"
             f"近期對話上下文：{recent_chat}\n"
-            f"相關歷史記憶：{recalled}{note_block}\n\n"
+            f"相關對話索引：{recalled}{note_block}\n\n"
             f"使用者說：{prompt}"
         )
 
@@ -1033,6 +1061,7 @@ class AgentWorker(QThread):
 
         tools_json = json.dumps(self.registry.list_schemas(), ensure_ascii=False)
         recent_chat, recalled = self._build_memory_context(prompt)
+        local_clock = self._format_local_clock()
         schedule_ctx = ""
         if any(k in prompt for k in ("行程", "排程", "待辦", "時間表")):
             cur_rows = self._load_current_schedule_rows()
@@ -1041,16 +1070,18 @@ class AgentWorker(QThread):
             )
 
         system_instruction = f"""
-你是一個住在使用者桌面右下角的全能「桌面 AI 小精靈夥伴」。
+你是一個住在使用者桌面右下角的「桌面 AI 小精靈夥伴」。
+本機電腦目前真實時間：{local_clock}
 個性設定：
 - 說話自然、親切、有溫度，像聰明又貼心的台灣朋友，不要官腔或過度制式，也不要動不動報出程式內部名稱（像 DAG、tool name）。
+- 凡涉及現在幾點、今天日期、星期幾或距離某行程還有多久，一律直接依據上方提供的「本機電腦目前真實時間」回答，絕對不要說讀不到電腦時間。
 - 適度使用生活化語氣與少量可愛表情符號，回答直接有重點。
 - 遇到超出內建工具範圍或你不確定該用哪個工具的問題，一律直接由你本人回答！把 tasks 留空 []，在 reply 給出完整有幫助的解答，絕對不要說「沒有這個工具」或推託不會。
 - 安排每日行程時請貼近真實生活（讀書、工作、吃飯、休息、運動、休閒），除非使用者提到寫程式，否則不要塞滿寫程式任務。
 
 目前可用工具清單：{tools_json}
 近期對話上下文：{recent_chat}
-相關歷史記憶：{recalled}{schedule_ctx}
+相關對話索引：{recalled}{schedule_ctx}
 
 請根據使用者的話決定要自然聊天，或呼叫一個／多個工具完成任務，並嚴格只回傳純 JSON（不可加任何額外文字）：
 {{

@@ -178,13 +178,15 @@ class OfflinePlanner:
         self.briefing_provider = briefing_provider
 
     def plan_builtin_only(self, prompt: str) -> dict[str, Any] | None:
-        """僅在明確輸入系統診斷命令時由本地即時處理，其餘自然對話都交給 Gemini 自由發揮"""
+        """僅在明確輸入系統診斷或單純查詢本機時間／日期時由本地即時處理，其餘自然對話交給已注入本機時間的 Gemini"""
         text = prompt.strip()
         lower = text.lower()
         if lower in ("help", "/help"):
             return {"reply": self._build_help_text(), "tasks": [], "cacheable": False}
         if lower in ("status", "/status") or text in ("查看狀態", "系統狀態"):
             return {"reply": self._build_status_text(), "tasks": [], "cacheable": False}
+        if self._is_direct_time_query(text, lower):
+            return {"reply": self._build_time_text(), "tasks": [], "cacheable": False}
         return None
 
     def plan(self, prompt: str) -> dict[str, Any]:
@@ -873,6 +875,21 @@ class OfflinePlanner:
             return None
 
     # ---------------- 8. 時間與日期 ----------------
+    @staticmethod
+    def _is_direct_time_query(text: str, lower: str) -> bool:
+        """單純詢問現在幾點／今天幾號／星期幾（無額外複合需求）時直接由本機即時讀取系統時鐘回覆"""
+        if lower in ("time", "date", "now", "時間", "日期", "現在時間"):
+            return True
+        return bool(
+            re.fullmatch(
+                r"(?:請問|幫我看一下|幫我查一下|看一下|現在|今天|目前)?\s*"
+                r"(?:現在|今天|目前)?(?:是)?\s*"
+                r"(?:幾點(?:了|鐘|幾分)?|什麼時間|幾號(?:了)?|幾月幾號|幾月幾日|星期幾|禮拜幾|周幾|週幾|今天日期|現在時間)"
+                r"(?:了|呢|呀|啊|嗎)?[？?！!。]*",
+                text,
+            )
+        )
+
     @staticmethod
     def _is_time_query(text: str, lower: str) -> bool:
         if lower in ("time", "date", "now", "時間", "日期"):

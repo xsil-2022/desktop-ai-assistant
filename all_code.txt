@@ -83,7 +83,7 @@ from core.base_skill import BaseSkill, SkillResult
 
 
 class CommandInvoker:
-    """命令模式執行器：使用執行緒安全的 Undo/Redo 雙堆疊管理可復原的電腦操作（遵循 DIP，由外部注入持久化紀錄與技能工廠）"""
+    """命令模式執行器：使用執行緒安全的 Undo/Redo 雙堆疊管理可復原操作（支援檔案整理、自選股、行程；遵循 DIP 由外部注入持久化紀錄與工廠）"""
 
     def __init__(
         self,
@@ -120,7 +120,7 @@ class CommandInvoker:
     def undo_last(self) -> SkillResult:
         with self._lock:
             if not self._undo_stack:
-                return SkillResult(False, "目前沒有可復原的電腦操作紀錄。")
+                return SkillResult(False, "目前沒有可復原的操作紀錄。")
 
             skill_instance, params = self._undo_stack.pop()
             result = skill_instance.undo()
@@ -269,7 +269,7 @@ class CircularChatQueue:
 
 
 class InvertedIndex:
-    """倒排索引：支援中英文簡易斷詞（2-gram + 英文單字），快速檢索歷史對話與新聞"""
+    """工作階段倒排索引（記憶體內）：支援中英文 2-gram 切詞，檢索本次執行期間的對話紀錄（關閉程式即清除）"""
 
     def __init__(self):
         self._lock = threading.RLock()
@@ -327,7 +327,7 @@ class InvertedIndex:
 
 
 class MemoryManager:
-    """整合短期對話、快取與長期記憶檢索的統一門面"""
+    """整合本次工作階段之快取、近期對話與倒排檢索（皆存於記憶體內，關閉程式後清除）"""
 
     def __init__(self):
         self.lru_cache = LRUCache(capacity=64)
@@ -462,7 +462,7 @@ class OfflinePlanner:
             ("雙堆疊", "命令模式", "undo", "redo"),
             "📌 **命令模式（Command Pattern）＋ Undo/Redo 雙堆疊**\n"
             "• 在本系統中位於 `agent/invoker.py`，入棧與出棧皆為 O(1)。\n"
-            "• 每次執行可復原的電腦操作（如整理檔案）都會保存獨立快照，讓你隨時一鍵「復原」或「重做」。",
+            "• 每次執行可復原操作（檔案分類整理、自選股增減、行程修改）都會保存獨立快照，可一鍵「復原」或「重做」。",
         ),
         (
             ("min-heap", "heap", "堆積", "排程"),
@@ -547,7 +547,7 @@ class OfflinePlanner:
         if self._is_status_query(text, lower):
             return {"reply": self._build_status_text(), "tasks": []}
 
-        # 3. 近期對話回顧（環狀佇列）與長期記憶檢索（倒排索引）
+        # 3. 本次工作階段對話回顧（環狀佇列）與關鍵字檢索（記憶體內倒排索引）
         memory_resp = self._handle_memory_query(text)
         if memory_resp is not None:
             return memory_resp
@@ -562,7 +562,7 @@ class OfflinePlanner:
                 "briefing": self.briefing_provider(),
             }
 
-        # 5. 電腦操作、組員 C 股市分析／行程排程與複合 DAG 任務
+        # 5. 基礎桌面操作、股市技術指標／行程排程與複合 DAG 任務
         task_plan = self._build_task_plan(text, lower)
         if task_plan is not None:
             return task_plan
@@ -643,30 +643,28 @@ class OfflinePlanner:
         )
 
         return (
-            "🤖 **桌面 AI 智慧助手 — 離線指令手冊**\n"
+            "🤖 **桌面 AI 智慧助手 — 實際支援功能與指令手冊**\n"
             "\n"
-            "1️⃣ **電腦控制 & 複合 DAG 任務**\n"
-            "  • 幫我整理桌面（整理真實桌面，先預覽清單並自動保留捷徑與系統檔）\n"
-            "  • 只整理桌面圖片、依月份整理桌面、整理下載資料夾、幫我整理桌面再開啟記事本\n"
-            "  • 開啟計算機、開啟記事本和計算機、開啟瀏覽器 https://google.com、搜尋 台積電新聞\n"
+            "1️⃣ **基礎桌面操作 & DAG 複合任務（僅支援以下 4 類本機操作）**\n"
+            "  • 整理桌面／資料夾檔案（先預覽清單、保留捷徑與系統檔，僅支援分類搬移與復原）\n"
+            "  • 開啟記事本、計算機、瀏覽器（限 http/https 網址）\n"
+            "  • 複合範例：幫我整理桌面再開啟記事本\n"
             "2️⃣ **雙堆疊復原 / 重做**\n"
-            "  • 復原 / undo、重做 / redo（或直接點下方快捷按鈕）\n"
-            "3️⃣ **記憶與快取演示**\n"
-            "  • 找一下之前整理資料夾的記憶（倒排索引檢索）\n"
-            "  • 最近對話 / 短期記憶（環狀佇列）、連續輸入同句閒聊可測 LRU Cache\n"
-            "4️⃣ **大數據新聞播報、股市分析與生活行程**\n"
-            "  • 播報今日新聞、抓科技新聞、大數據抓取財經頭條（6 頻道平行抓取＋熱詞＋文字播報稿＋小精靈跑馬燈）\n"
-            "  • 每日簡報（預設追蹤 8 檔台美股＋焦點新聞＋生活化行程表，可在儀表板自由增減自選股）\n"
-            "  • 加入自選股 00878、移除自選股 TSLA、幫我排行程：買咖啡、去健身房、跟朋友吃晚餐\n"
-            "5️⃣ **精靈變身、互動 & 實用小工具**\n"
-            "  • 變身小雞、變身兔兔、變身幽靈、變回小貓、隨機變身（右鍵選單也能切換！）\n"
-            "  • 摸摸頭、餵你吃點心、跳舞賣萌、去巡邏、去睡覺、醒醒、查看狀態 / status\n"
-            "  • 現在幾點、算一下 (1085 + 15) * 2、擲 2 顆骰子、拋硬幣、幫我選 拉麵 還是 咖哩\n"
-            "  • 講個笑話、問我演算法（如：什麼是 DAG / LRU / 線段樹 / TF-IDF / 馬可夫鏈）\n"
+            "  • 復原 / undo、重做 / redo（支援檔案整理跨重啟復原，以及自選股／行程當次復原）\n"
+            "3️⃣ **工作階段記憶體索引（僅存於本次執行記憶體，關閉程式即清除）**\n"
+            "  • 找一下剛才整理資料夾的對話（記憶體內 2-gram 倒排索引）\n"
+            "  • 最近對話（環狀佇列最近 10 筆）、重複同句查詢可觀察 LRU Cache 命中\n"
+            "4️⃣ **Google News RSS 新聞、Yahoo 股市指標與行程排程**\n"
+            "  • 抓取今日新聞／科技新聞（6 個 Google News RSS 頻道去重與詞頻統計，斷網不顯示假新聞）\n"
+            "  • 自選股技術指標（Yahoo Finance 近 60 日收盤價，僅供學習參考、非投資建議，查無代號直接提示失敗）\n"
+            "  • 加入／移除自選股、排定每日行程（支援自選時間與 Google 日曆連動）\n"
+            "5️⃣ **桌面精靈互動 & 內建小工具**\n"
+            "  • 切換外觀（小助理／小貓／兔兔／小雞／幽靈）、摸摸頭、巡邏、睡覺、查看狀態 / status\n"
+            "  • 報時、安全算式計算（ast 白名單）、擲骰子、拋硬幣、隨機選擇\n"
             "\n"
             f"🧩 **目前載入的外掛技能**\n{skill_lines}\n"
             "\n"
-            "💡 若在專案根目錄建立 .env 並設定 GEMINI_API_KEY，將自動啟用 Gemini 自由對話與智慧規劃。"
+            "💡 若在專案根目錄建立 .env 並設定 GEMINI_API_KEY，將啟用 Gemini 對話與工具規劃。"
         )
 
     @staticmethod
@@ -709,9 +707,9 @@ class OfflinePlanner:
             f"• 運作模式：{mode_text}\n"
             f"• 已載入外掛技能（{len(self.registry.list_names())}）：{skill_names}\n"
             f"• 雙堆疊紀錄：Undo Stack = {self.invoker.undo_count} 筆 / Redo Stack = {self.invoker.redo_count} 筆\n"
-            f"• 短期對話環狀佇列：{len(self.memory.short_term)} / {self.memory.short_term.capacity} 筆\n"
-            f"• 長期記憶倒排索引：{self.memory.inverted_index.doc_count} 筆文件 / {self.memory.inverted_index.term_count} 個詞彙\n"
-            f"• LRU Cache 快取：{len(self.memory.lru_cache)} / {self.memory.lru_cache.capacity} 筆"
+            f"• 短期對話環狀佇列（記憶體內）：{len(self.memory.short_term)} / {self.memory.short_term.capacity} 筆\n"
+            f"• 工作階段對話倒排索引（關閉程式即清除）：{self.memory.inverted_index.doc_count} 筆文件 / {self.memory.inverted_index.term_count} 個詞彙\n"
+            f"• LRU Cache 快取（記憶體內）：{len(self.memory.lru_cache)} / {self.memory.lru_cache.capacity} 筆"
         )
 
     # ---------------- 3. 記憶查詢 ----------------
@@ -884,7 +882,7 @@ class OfflinePlanner:
             last_id = t_id
             return {"reply": "好的，馬上幫你處理自選股清單：", "tasks": tasks}
 
-        # (B-3) 大數據每日新聞抓取與播報指令
+        # (B-3) 6 頻道 Google News RSS 新聞抓取與摘要指令
         if self.registry.get("daily_news_broadcast") is not None and any(
             k in text for k in ("新聞", "播報", "頭條", "熱詞", "快報")
         ):
@@ -913,7 +911,7 @@ class OfflinePlanner:
             )
             last_id = t_id
             return {
-                "reply": "好的，馬上用 6 頻道大數據幫你抓取今日新聞並準備播報～",
+                "reply": "好的，馬上從 6 個 Google News RSS 頻道幫你抓取最新新聞～",
                 "tasks": tasks,
             }
 
@@ -2498,7 +2496,7 @@ class AgentWorker(QThread):
 - 【重要】單純聊天、閒聊、問知識、分享心情、吐苦水或詢問自我成長／生活建議時，tasks 必須保持空陣列 []，千萬不要擅自呼叫行程表或其他工具！把溫暖且有幫助的回答直接寫在 reply 即可。
 - 只有在使用者「明確要求」執行功能時才填入 tasks：
   • 要新增／移除／查看關注股票或嫌簡報股票太少時 → manage_watchlist。
-  • 要看今日新聞、大數據抓新聞、新聞播報或熱詞排行時 → daily_news_broadcast（可設 ticker: true 啟動小精靈跑馬燈）。
+  • 要看今日新聞、抓取 Google News RSS 新聞或關鍵字新聞時 → daily_news_broadcast（可設 ticker: true 啟動小精靈跑馬燈）。
   • 行程規則（嚴格遵守，絕不可隨意覆蓋使用者排好的行程！）：
     - 使用者只是「匯報／查看／問今天有什麼行程」→ tasks 留空 [] 直接依上方已存行程表回答，或呼叫 optimize_daily_schedule 且 mode="view"（絕對不要填 custom_tasks！）。
     - 使用者說要「新增／加入某件待辦」→ 呼叫 optimize_daily_schedule 且 mode="append"，只放新增項目並保留原本行程（有指定時間就填 start_time 如 "14:30"）。
@@ -2812,15 +2810,21 @@ class DailyBriefingScheduler(QObject):
         top_news = self.news_analyzer.rank_top_k_tfidf(query=query_terms, top_k=2)
         schedule_rows = self.scheduler_opt.optimize_daily_schedule(self._load_today_tasks())
 
+        ok_count = sum(1 for r in stock_rows if r.get("ok"))
+        stock_status = (
+            f"取得 {ok_count}/{len(stock_rows)} 檔 Yahoo Finance 收盤價（僅供指標參考）"
+            if ok_count > 0
+            else f"⚠️ 0/{len(stock_rows)} 檔無法連線 Yahoo Finance（未產生模擬價格）"
+        )
         headline_text = (
             " ｜ ".join([title for _, title in top_news])
             if top_news
-            else "今日盤面平穩，暫無重大突發快訊"
+            else "無法連線 Google News RSS（未顯示假新聞）"
         )
         now = datetime.now()
         summary = (
-            f"【{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d} 每日情報】"
-            f"追蹤 {len(stock_rows)} 檔自選股｜焦點：{headline_text}"
+            f"【{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d} 每日摘要】"
+            f"{stock_status}｜RSS：{headline_text}"
         )
         return {
             "summary": summary,
@@ -2829,7 +2833,7 @@ class DailyBriefingScheduler(QObject):
         }
 
     def trigger_now(self) -> dict[str, Any]:
-        """同步產出今日簡報與大數據新聞播報並推播至儀表板（適用於背景執行緒或測試）"""
+        """同步產出今日摘要與 6 頻道 Google News RSS 新聞並推播至儀表板（適用於背景執行緒或測試）"""
         payload = self.build_briefing_payload()
         news_payload = self.news_analyzer.build_daily_broadcast(top_k=15)
         if not self._stopped:
@@ -2846,7 +2850,7 @@ class DailyBriefingScheduler(QObject):
         auto_ticker: bool = False,
         force_refresh: bool = False,
     ):
-        """非阻塞觸發：在背景執行緒多頻道抓取大數據每日新聞並推送至新聞播報分頁"""
+        """非阻塞觸發：在背景執行緒抓取 6 頻道 Google News RSS 並推送至新聞分頁"""
         if not self._news_lock.acquire(blocking=False):
             return
 
@@ -2861,14 +2865,14 @@ class DailyBriefingScheduler(QObject):
                     top_k=top_k,
                     force_refresh=force_refresh,
                 )
-                news_payload["auto_ticker"] = auto_ticker
+                news_payload["auto_ticker"] = auto_ticker and bool(news_payload.get("is_live"))
                 news_payload["switch_tab"] = True
                 if not self._stopped:
                     self.signals.news_broadcast_ready.emit(news_payload)
             finally:
                 self._news_lock.release()
 
-        threading.Thread(target=_worker, name="BigDataNewsThread", daemon=True).start()
+        threading.Thread(target=_worker, name="RssNewsFetchThread", daemon=True).start()
 
     def trigger_async(self):
         """非阻塞觸發：在背景執行緒執行股市與 RSS 抓取，完全不卡頓畫面"""
@@ -3367,7 +3371,7 @@ class NewsArticle:
 
 
 class NewsAnalyzer:
-    """多頻道平行大數據新聞引擎：6 頻道 RSS 抓取 + Jaccard 去重熱度統計 + 熱詞挖掘 + TF-IDF 排序"""
+    """6 頻道 Google News RSS 新聞聚合引擎：RSS 平行抓取 + 倒排索引 Jaccard 去重 + 熱詞統計 + TF-IDF 排序"""
 
     CHANNEL_FEEDS: ClassVar[dict[str, str]] = {
         "頭條焦點": "https://news.google.com/rss?hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
@@ -3446,89 +3450,15 @@ class NewsAnalyzer:
         "setn",
     }
 
-    FALLBACK_ARTICLES: ClassVar[list[dict[str, str]]] = [
-        {
-            "category": "全球財經",
-            "source": "財經快訊",
-            "title": "台積電先進製程產能滿載，AI 伺服器晶片需求帶動半導體供應鏈上揚",
-        },
-        {
-            "category": "全球財經",
-            "source": "國際金融",
-            "title": "美國聯準會釋出最新利率政策訊號，市場關注通膨降溫與降息節奏",
-        },
-        {
-            "category": "科技趨勢",
-            "source": "科技新報",
-            "title": "全球科技巨頭擴大 AI 資料中心資本支出，台灣硬體代工與散熱族群受惠",
-        },
-        {
-            "category": "科技趨勢",
-            "source": "數位時代",
-            "title": "新一代生成式 AI 代理人落地桌面端，帶動個人工作流自動化風潮",
-        },
-        {
-            "category": "頭條焦點",
-            "source": "焦點日報",
-            "title": "全台各地日夜溫差擴大，氣象專家提醒早出晚歸注意保暖與降雨變化",
-        },
-        {
-            "category": "頭條焦點",
-            "source": "即時新聞",
-            "title": "高鐵與台鐵研議連假疏運加開班次，線上訂票系統同步優化分流",
-        },
-        {
-            "category": "台灣在地",
-            "source": "生活日報",
-            "title": "雙北捷運多條延伸線工程進度超前，通勤族期待舒緩尖峰車潮",
-        },
-        {
-            "category": "台灣在地",
-            "source": "財經日報",
-            "title": "台灣半導體與綠能產業徵才開跑，跨域人才薪資創近年新高",
-        },
-        {
-            "category": "國際局勢",
-            "source": "國際觀察",
-            "title": "國際地緣政治局勢牽動航運運價，能源與原物料價格出現短線波動",
-        },
-        {
-            "category": "國際局勢",
-            "source": "歐洲財經",
-            "title": "歐元區製造業採購經理人指數小幅回溫，出口導向企業展望穩健",
-        },
-        {
-            "category": "全球財經",
-            "source": "匯市焦點",
-            "title": "日圓匯率震盪加劇，亞洲主要股市外資動向呈現科技與防禦類股輪動",
-        },
-        {
-            "category": "生活健康",
-            "source": "健康百科",
-            "title": "營養師分享久坐上班族護眼與伸展指南，每小時起身五分鐘最有效",
-        },
-        {
-            "category": "生活健康",
-            "source": "生活風格",
-            "title": "咖啡因攝取黃金時段解析，下午兩點前飲用有助兼顧專注與睡眠品質",
-        },
-        {
-            "category": "科技趨勢",
-            "source": "資安觀察",
-            "title": "雲端與個人裝置零信任防護升溫，雙重驗證與金鑰管理成標準配備",
-        },
-    ]
-
-    FALLBACK_NEWS: ClassVar[list[str]] = [item["title"] for item in FALLBACK_ARTICLES]
-
     _cache_lock: ClassVar[threading.RLock] = threading.RLock()
     _cached_corpus: ClassVar[list[NewsArticle]] = []
     _cached_raw_count: ClassVar[int] = 0
     _cached_cat_counts: ClassVar[dict[str, int]] = {}
     _cache_timestamp: float = 0.0
-    _cache_ttl_sec: float = 300.0  # 5 分鐘大數據語料快取
+    _cache_ttl_sec: float = 300.0  # 5 分鐘 RSS 語料快取
     _fail_until: float = 0.0
     _fail_cooldown_sec: float = 60.0
+    _last_error: ClassVar[str] = ""
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
@@ -3626,7 +3556,7 @@ class NewsAnalyzer:
     def fetch_big_data_corpus(
         self, per_channel_limit: int = 40, force_refresh: bool = False
     ) -> tuple[list[NewsArticle], int, dict[str, int]]:
-        """6 頻道多執行緒平行抓取大數據新聞語料，自動去重並快取 5 分鐘"""
+        """6 個 Google News RSS 頻道多執行緒平行抓取，去重後快取 5 分鐘；失敗時回傳空清單而不顯示假新聞"""
         now = time.monotonic()
         with self._cache_lock:
             if (
@@ -3634,6 +3564,7 @@ class NewsAnalyzer:
                 and self._cached_corpus
                 and (now - self._cache_timestamp) < self._cache_ttl_sec
             ):
+                NewsAnalyzer._last_error = ""
                 return (
                     [NewsArticle(**a.to_dict()) for a in self._cached_corpus],
                     self._cached_raw_count,
@@ -3641,8 +3572,16 @@ class NewsAnalyzer:
                 )
             in_cooldown = not force_refresh and now < self._fail_until
 
-        if in_cooldown or os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
-            return self._fallback_corpus()
+        if os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
+            with self._cache_lock:
+                NewsAnalyzer._last_error = "目前為離線模式，未連線抓取 Google News RSS。"
+            return [], 0, {}
+        if in_cooldown:
+            with self._cache_lock:
+                NewsAnalyzer._last_error = (
+                    "近期無法連線至 Google News RSS（冷卻中），請檢查網路後重試。"
+                )
+            return [], 0, {}
 
         all_raw: list[NewsArticle] = []
         cat_counts: dict[str, int] = {}
@@ -3663,7 +3602,10 @@ class NewsAnalyzer:
         if not all_raw:
             with self._cache_lock:
                 NewsAnalyzer._fail_until = time.monotonic() + self._fail_cooldown_sec
-            return self._fallback_corpus()
+                NewsAnalyzer._last_error = (
+                    "無法連線至 Google News RSS（6 個頻道皆抓取失敗，請檢查網路狀態）。"
+                )
+            return [], 0, {}
 
         unique_articles = self._deduplicate_and_score_heat(all_raw)
         raw_total = len(all_raw)
@@ -3673,25 +3615,12 @@ class NewsAnalyzer:
             NewsAnalyzer._cached_raw_count = raw_total
             NewsAnalyzer._cached_cat_counts = dict(cat_counts)
             NewsAnalyzer._cache_timestamp = time.monotonic()
+            NewsAnalyzer._last_error = ""
 
         return unique_articles, raw_total, cat_counts
 
-    @classmethod
-    def _fallback_corpus(cls) -> tuple[list[NewsArticle], int, dict[str, int]]:
-        articles = [
-            NewsArticle(
-                title=item["title"],
-                source=item["source"],
-                category=item["category"],
-                heat=2 if i < 3 else 1,
-            )
-            for i, item in enumerate(cls.FALLBACK_ARTICLES)
-        ]
-        cat_counts: dict[str, int] = Counter(a.category for a in articles)
-        return articles, len(articles), dict(cat_counts)
-
     def fetch_headlines(self, limit: int = 15, force_refresh: bool = False) -> list[str]:
-        """相容舊介面：回傳精選新聞標題清單"""
+        """相容舊介面：回傳真實抓取到的新聞標題清單（離線或失敗時回傳 []）"""
         articles, _, _ = self.fetch_big_data_corpus(force_refresh=force_refresh)
         return [a.title for a in articles[:limit]]
 
@@ -3699,7 +3628,7 @@ class NewsAnalyzer:
     def extract_hot_keywords(
         cls, articles: list[NewsArticle], top_k: int = 8
     ) -> list[tuple[str, int]]:
-        """大數據熱詞探勘：統計所有新聞中出現頻率最高的關鍵詞與科技／財經英文代號"""
+        """RSS 標題詞頻統計：找出出現頻率最高的中文 2~3 字詞組與英文代號"""
         doc_freq: Counter[str] = Counter()
         for art in articles:
             terms: set[str] = set()
@@ -3799,14 +3728,14 @@ class NewsAnalyzer:
         kw_str = "、".join([w for w, _ in hot_keywords[:5]]) if hot_keywords else "財經與科技動態"
 
         lines = [
-            f"各位{greeting}！今天是 {now.month} 月 {now.day} 日，歡迎收看 AI 大數據每日新聞播報。",
-            f"本次同步彙整 6 大新聞頻道共 {total_scraped} 則即時快訊，經語意去重精選出 {unique_count} 則獨立焦點；今天討論度最高的關鍵字是：{kw_str}。",
-            f"以下為你播報本日{scope}精選焦點：",
+            f"各位{greeting}！今天是 {now.month} 月 {now.day} 日，以下是 6 頻道 Google News RSS 新聞整理。",
+            f"本次從 6 個 Google News RSS 頻道彙整共 {total_scraped} 則快訊，經標題去重精選出 {unique_count} 則獨立新聞；高頻關鍵字：{kw_str}。",
+            f"以下為本日{scope}精選焦點：",
         ]
         for idx, art in enumerate(articles[:6], 1):
-            heat_tag = f"（跨 {art.heat} 頻道熱議）" if art.heat >= 2 else ""
+            heat_tag = f"（跨 {art.heat} 頻道出現）" if art.heat >= 2 else ""
             lines.append(f"第 {idx} 則【{art.category}】：{art.title}{heat_tag}。")
-        lines.append("以上就是今天的精選新聞播報，祝你今天順心愉快！")
+        lines.append("以上為本次 RSS 新聞摘要（雙擊下方表格可開原文閱讀）。")
         return "\n".join(lines)
 
     def build_daily_broadcast(
@@ -3816,28 +3745,42 @@ class NewsAnalyzer:
         top_k: int = 12,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """建立完整的大數據每日新聞分析與主播播報封包"""
+        """建立 6 頻道 Google News RSS 新聞整理封包；抓取失敗時誠實回報、不顯示寫死的假新聞"""
         articles, total_scraped, cat_counts = self.fetch_big_data_corpus(
             force_refresh=force_refresh
         )
-        hot_keywords = self.extract_hot_keywords(articles, top_k=8)
+        now = datetime.now()
+        ts = f"{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d}"
+        cat_clean = (category or "全部").strip() or "全部"
+        q_clean = (query or "").strip()
 
-        cat_clean = (category or "全部").strip()
-        if cat_clean and cat_clean != "全部":
+        if not articles:
+            with self._cache_lock:
+                err_msg = self._last_error or "無法連線至 Google News RSS。"
+            return {
+                "timestamp": ts,
+                "category": cat_clean,
+                "query": q_clean,
+                "is_live": False,
+                "error": err_msg,
+                "total_scraped": 0,
+                "unique_count": 0,
+                "category_counts": {},
+                "hot_keywords": [],
+                "articles": [],
+                "broadcast_script": (
+                    f"⚠️ {err_msg}\n（系統已禁止顯示寫死的假新聞，請確認網路連線後重新抓取 RSS。）"
+                ),
+            }
+
+        hot_keywords = self.extract_hot_keywords(articles, top_k=8)
+        if cat_clean != "全部":
             filtered = [a for a in articles if a.category == cat_clean]
         else:
             filtered = list(articles)
-            cat_clean = "全部"
 
-        q_clean = (query or "").strip()
-        if q_clean:
-            ranked = self._score_articles_tfidf(filtered, q_clean)
-        else:
-            # 未指定查詢時，優先呈現熱度最高且多元分類均衡的焦點新聞
-            ranked = self._score_articles_tfidf(filtered, "")
-
+        ranked = self._score_articles_tfidf(filtered, q_clean)
         selected = ranked[: max(1, int(top_k))]
-        now = datetime.now()
         script = self._build_anchor_script(
             articles=selected,
             total_scraped=total_scraped,
@@ -3846,9 +3789,11 @@ class NewsAnalyzer:
             category=cat_clean,
         )
         return {
-            "timestamp": f"{now.month:02d}/{now.day:02d} {now.hour:02d}:{now.minute:02d}",
+            "timestamp": ts,
             "category": cat_clean,
             "query": q_clean,
+            "is_live": True,
+            "error": "",
             "total_scraped": total_scraped,
             "unique_count": len(articles),
             "category_counts": cat_counts,
@@ -4280,9 +4225,9 @@ class ScheduleOptimizer:
 import json
 import math
 import os
-import random
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -4291,7 +4236,11 @@ from urllib.parse import quote
 
 
 class MinMaxSegmentTree:
-    """線段樹：支援 O(log N) 查詢任意歷史區間 [l, r] 的最高價與最低價"""
+    """
+    線段樹：O(N) 建樹，支援 O(log N) 查詢任意歷史區間 [l, r] 的最高價與最低價。
+    註：若只需對少量資料（如 60 天）做單次區間查詢，直接使用內建 min()/max() 即可；
+    此資料結構係供高頻多次歷史區間查詢與 benchmark.py 複雜度對照實驗（N >= 2,000 時顯著加速）。
+    """
 
     def __init__(self, prices: list[float]):
         self.n = len(prices)
@@ -4430,7 +4379,7 @@ class StockAnalyzer:
 
     @classmethod
     def _fetch_yahoo_chart_prices(cls, ticker: str, days: int) -> list[float]:
-        """直接呼叫 Yahoo Finance v8 Chart API（0 套件啟動耗時、完全避開中文路徑 curl SSL 錯誤、8 檔平行只要 ~0.3 秒）"""
+        """直接呼叫 Yahoo Finance v8 Chart API 取得歷史日收盤價（查無代號與網路失敗分開回報）"""
         range_param = "3mo" if days <= 65 else ("6mo" if days <= 130 else "1y")
         encoded = quote(ticker, safe=".")
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range={range_param}&interval=1d"
@@ -4441,19 +4390,35 @@ class StockAnalyzer:
                 "Accept": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        results = (data.get("chart") or {}).get("result") or []
+        try:
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 404):
+                raise LookupError(f"Yahoo Finance 查無股票代號「{ticker}」") from exc
+            raise ConnectionError(f"Yahoo Finance 回應錯誤（HTTP {exc.code}）") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise ConnectionError(f"無法連線至 Yahoo Finance（{exc}）") from exc
+
+        chart = data.get("chart") or {}
+        if chart.get("error"):
+            desc = (chart["error"] or {}).get("description") or f"查無代號「{ticker}」"
+            raise LookupError(f"Yahoo Finance 查無資料：{desc}")
+        results = chart.get("result") or []
         if not results:
-            return []
+            raise LookupError(f"Yahoo Finance 查無股票代號「{ticker}」")
         quotes = ((results[0].get("indicators") or {}).get("quote") or [{}])[0]
         raw_closes = quotes.get("close") or []
         closes = [round(float(x), 2) for x in raw_closes if x is not None]
-        return closes[-days:] if len(closes) >= 20 else []
+        if len(closes) < 20:
+            raise LookupError(f"「{ticker}」可用歷史收盤價不足 20 筆（實際 {len(closes)} 筆）")
+        return closes[-days:]
 
     @classmethod
-    def fetch_prices(cls, ticker: str = "2330.TW", days: int = 60) -> list[float]:
-        """優先透過高速 Yahoo Chart API 抓真實收盤價（附 5 分鐘快取與斷網冷卻）；離線自動生成可重現走勢"""
+    def fetch_prices_with_status(
+        cls, ticker: str = "2330.TW", days: int = 60
+    ) -> tuple[list[float], str | None]:
+        """向 Yahoo Finance 抓取真實歷史收盤價（附 5 分鐘快取）；失敗時明確回傳錯誤，絕不以亂數偽造股價"""
         days = max(2, int(days))
         now = time.monotonic()
         cache_key = (ticker, days)
@@ -4461,28 +4426,31 @@ class StockAnalyzer:
         with cls._cache_lock:
             cached = cls._price_cache.get(cache_key)
             if cached and (now - cached[0]) < cls._cache_ttl_sec:
-                return list(cached[1])
+                return list(cached[1]), None
             in_cooldown = now < cls._fail_until
 
-        if not in_cooldown and os.getenv("GEMINI_OFFLINE_ONLY", "").strip() != "1":
-            try:
-                result = cls._fetch_yahoo_chart_prices(ticker, days)
-                if len(result) >= 20:
-                    with cls._cache_lock:
-                        cls._price_cache[cache_key] = (time.monotonic(), list(result))
-                    return result
-            except Exception:
-                with cls._cache_lock:
-                    cls._fail_until = time.monotonic() + cls._fail_cooldown_sec
+        if os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
+            return [], "目前為離線模式，未連線至 Yahoo Finance 取得報價"
+        if in_cooldown:
+            return [], "近期連線 Yahoo Finance 失敗（冷卻中），請檢查網路後重試"
 
-        # 離線備援：直接使用股票代號字串當隨機種子，避免字元總和碰撞
-        rng = random.Random(f"stock-seed-{ticker}")
-        base_map = {"2330": 1050.0, "2454": 1300.0, "2317": 210.0, "0050": 195.0, "NVDA": 135.0}
-        base = next((v for k, v in base_map.items() if k in ticker), 220.0)
-        prices = [base]
-        for _ in range(days - 1):
-            change_pct = rng.uniform(-0.024, 0.026)
-            prices.append(round(max(10.0, prices[-1] * (1.0 + change_pct)), 2))
+        try:
+            result = cls._fetch_yahoo_chart_prices(ticker, days)
+            with cls._cache_lock:
+                cls._price_cache[cache_key] = (time.monotonic(), list(result))
+            return result, None
+        except LookupError as exc:
+            # 單一無效代號（例如 NOTAREALSTOCK）不應觸發全域斷網冷卻，避免影響其他正常標的
+            return [], str(exc)
+        except ConnectionError as exc:
+            with cls._cache_lock:
+                cls._fail_until = time.monotonic() + cls._fail_cooldown_sec
+            return [], str(exc)
+
+    @classmethod
+    def fetch_prices(cls, ticker: str = "2330.TW", days: int = 60) -> list[float]:
+        """回傳真實歷史收盤價；若查無代號或離線則回傳空串列 []（不編造假價格）"""
+        prices, _ = cls.fetch_prices_with_status(ticker=ticker, days=days)
         return prices
 
     @staticmethod
@@ -4550,11 +4518,33 @@ class StockAnalyzer:
         return round(max_profit_pct * 100.0, 2), best_pair[0], best_pair[1]
 
     def analyze_ticker(self, ticker: str, display_name: str = "") -> dict[str, Any]:
-        """整合分析單一標的，直接輸出相容組員 A 儀表板格式的字典"""
+        """整合分析單一標的（資料來源：Yahoo Finance 近 60 日收盤價；失敗時明確回報、不編造數據）"""
         norm_ticker, default_name = self.normalize_ticker(ticker)
         label = (display_name or "").strip() or default_name
+        formatted_name = (
+            f"{label} ({norm_ticker})"
+            if label and label.upper() != norm_ticker.upper()
+            else norm_ticker
+        )
 
-        prices = self.fetch_prices(norm_ticker, days=60)
+        prices, err = self.fetch_prices_with_status(norm_ticker, days=60)
+        if not prices:
+            reason = err or "無法取得歷史收盤價"
+            return {
+                "name": formatted_name,
+                "price": "無法取得報價",
+                "ma": "資料未取得",
+                "advice": f"⚠️ {reason}（不產生模擬價格）",
+                "ok": False,
+                "error": reason,
+                "raw": {
+                    "ticker": norm_ticker,
+                    "ok": False,
+                    "error": reason,
+                    "source": "Yahoo Finance (unavailable)",
+                },
+            }
+
         latest = prices[-1]
         prev = prices[-2] if len(prices) >= 2 else latest
         pct_change = ((latest - prev) / prev * 100.0) if prev else 0.0
@@ -4564,36 +4554,34 @@ class StockAnalyzer:
         ma5 = ma5_series[-1] if ma5_series else latest
         ma20 = ma20_series[-1] if ma20_series else latest
 
-        seg_tree = MinMaxSegmentTree(prices)
-        low_20, high_20 = seg_tree.query(len(prices) - 20, len(prices) - 1)
+        # 單次 20 日極值直接用內建 min/max 即可（MinMaxSegmentTree 留作大量區間多次查詢用途）
+        recent_20 = prices[-20:]
+        low_20, high_20 = min(recent_20), max(recent_20)
         max_dd, _, _ = self.calc_max_drawdown_dp(prices)
         best_gain, _, _ = self.best_buy_sell_dp(prices)
 
         if ma5 > ma20 and latest >= ma5:
-            trend_label = f"MA5({ma5}) 高於 MA20({ma20}) 多頭"
-            advice = f"最大回撤 {max_dd}% / 偏多續抱"
+            trend_label = f"MA5({ma5}) > MA20({ma20})｜均線偏強"
         elif ma5 < ma20 and latest <= ma5:
-            trend_label = f"MA5({ma5}) 低於 MA20({ma20}) 空頭"
-            advice = f"最大回撤 {max_dd}% / 防禦觀望"
+            trend_label = f"MA5({ma5}) < MA20({ma20})｜均線偏弱"
         else:
-            trend_label = f"MA5({ma5}) 貼近 MA20({ma20}) 盤整"
-            advice = f"20日區間 {low_20}~{high_20} / 區間操作"
+            trend_label = f"MA5({ma5}) ≈ MA20({ma20})｜均線震盪"
 
+        # 明確僅呈現客觀技術指標，不提供買賣投資建議
+        advice = f"60日回撤 {max_dd}%｜20日 {low_20}~{high_20}（僅供指標參考）"
         sign = "+" if pct_change >= 0 else ""
-        formatted_name = (
-            f"{label} ({norm_ticker})"
-            if label and label.upper() != norm_ticker.upper()
-            else norm_ticker
-        )
+
         return {
-            # 對應組員 A 表格的四個欄位
             "name": formatted_name,
             "price": f"{latest:,.2f} ({sign}{pct_change:.2f}%)",
             "ma": trend_label,
             "advice": advice,
-            # 額外結構化數據供 AI 對話與報告引用
+            "ok": True,
+            "error": "",
             "raw": {
                 "ticker": norm_ticker,
+                "ok": True,
+                "source": "Yahoo Finance (1d close)",
                 "latest": latest,
                 "ma5": ma5,
                 "ma20": ma20,
@@ -4976,8 +4964,8 @@ def bench_segment_tree() -> BenchmarkPanel:
 
     ratio = naive_ms[-1] / max(seg_ms[-1], 0.001)
     return BenchmarkPanel(
-        title="1. 線段樹區間極值（500 次查詢）",
-        subtitle="MinMaxSegmentTree O(log N) vs 暴力切片 O(N)",
+        title="1. 線段樹多區間極值（500 次查詢）",
+        subtitle="高頻多次查詢對照：O(log N) vs 單次 min/max O(N)",
         x_label="歷史天數 N",
         x_values=ns,
         series=[
@@ -5124,9 +5112,9 @@ def bench_news_dedup() -> BenchmarkPanel:
 
     ratio = naive_ms[-1] / max(fast_ms[-1], 0.001)
     return BenchmarkPanel(
-        title="4. 大數據新聞去重（倒排索引）",
+        title="4. RSS 新聞標題去重（倒排索引）",
         subtitle="倒排索引候選近 O(N) vs 全對比 O(N²)",
-        x_label="原始新聞數 N",
+        x_label="原始標題數 N",
         x_values=ns,
         series=[
             SeriesData("倒排索引去重 近O(N)", fast_ms, "#2563EB"),
@@ -5296,7 +5284,7 @@ def render_benchmark_chart(panels: list[BenchmarkPanel], output_path: Path) -> P
     p.drawText(
         QRectF(40, 22, width - 80, 44),
         Qt.AlignmentFlag.AlignCenter,
-        "桌面 AI 智慧助手 — 核心演算法時間複雜度實測報告（Python 3.13）",
+        "桌面 AI 助手 — 核心演算法時間複雜度實測報告（Python 3.13）",
     )
     p.setPen(QColor("#475569"))
     p.setFont(QFont(font_family, 11))
@@ -5594,12 +5582,12 @@ class SignalBridge(QObject):
     pet_state_changed = pyqtSignal(str)  # ty: ignore[missing-argument]
     # B -> A：切換精靈外觀型態 ("assistant", "cat", "bunny", "chick", "ghost", "random")
     pet_form_changed = pyqtSignal(str)  # ty: ignore[missing-argument]
-    # B -> A：高風險電腦操作確認請求
+    # B -> A：高風險本機檔案操作確認請求
     request_confirmation = pyqtSignal(str)  # ty: ignore[missing-argument]
 
     # C -> A：每日定時股票與行程簡報完成
     daily_briefing_ready = pyqtSignal(dict)  # ty: ignore[missing-argument]
-    # C -> A：大數據每日新聞抓取與播報稿完成
+    # C -> A：6 頻道 Google News RSS 新聞抓取與摘要完成
     news_broadcast_ready = pyqtSignal(dict)  # ty: ignore[missing-argument]
     # C -> A：每天早上 09:00 定時詢問今日行程（含 Google 日曆自動同步結果）
     morning_schedule_checkin = pyqtSignal(dict)  # ty: ignore[missing-argument]
@@ -5646,7 +5634,7 @@ def main():
     signals = SignalBridge()
     mascot = MascotWidget(initial_form=PetForm.ASSISTANT)
 
-    # 組員 C：每日定時股市技術分析、大數據新聞、Min-Heap 智慧排程與 09:00 行程詢問引擎
+    # 組員 C：每日定時 Yahoo 股市指標、Google News RSS 聚合、Min-Heap 排程與 09:00 行程詢問引擎
     daily_cron = DailyBriefingScheduler(
         signals=signals,
         run_hour=8,
@@ -6544,8 +6532,8 @@ from core.base_skill import BaseSkill, RiskLevel, SkillResult
 class DailyNewsBroadcastSkill(BaseSkill):
     name = "daily_news_broadcast"
     description = (
-        "多頻道大數據平行抓取每日新聞（頭條、台灣、全球財經、科技、國際、生活），"
-        "自動語意去重與熱詞挖掘，產生主播文字播報稿並可啟動小精靈頭條跑馬燈"
+        "從 6 個 Google News RSS 頻道（頭條、台灣、全球財經、科技、國際、生活）平行抓取新聞，"
+        "做標題去重與關鍵字詞頻統計，產生摘要稿並可開啟小精靈頭條跑馬燈（斷網不顯示假新聞）"
     )
     risk_level = RiskLevel.LOW
     parameters_schema: ClassVar[dict[str, Any]] = {
@@ -6600,8 +6588,16 @@ class DailyNewsBroadcastSkill(BaseSkill):
             top_k=top_k,
             force_refresh=force_refresh,
         )
-        payload["auto_ticker"] = ticker
+        if not payload.get("is_live"):
+            payload["auto_ticker"] = False
+            err = payload.get("error") or "無法連線至 Google News RSS"
+            return SkillResult(
+                False,
+                f"⚠️ 無法取得 Google News RSS 即時新聞：{err}\n（系統不會顯示寫死的假新聞，請確認網路後重試。）",
+                data={"news_broadcast": payload},
+            )
 
+        payload["auto_ticker"] = ticker
         hot_str = "、".join([f"#{w}({c})" for w, c in payload["hot_keywords"][:5]]) or "無"
         top_lines = "\n".join(
             [
@@ -6611,8 +6607,8 @@ class DailyNewsBroadcastSkill(BaseSkill):
         )
         ticker_note = "\n📺 已同步為你開啟小精靈頭條跑馬燈！" if ticker else ""
         msg = (
-            f"📰 **大數據每日新聞抓取完成**（共彙整 {payload['total_scraped']} 則 → 去重 {payload['unique_count']} 則）\n"
-            f"🔥 今日熱詞：{hot_str}\n"
+            f"📰 **Google News RSS 每日新聞抓取完成**（6 頻道共 {payload['total_scraped']} 則 → 去重 {payload['unique_count']} 則）\n"
+            f"🔥 高頻關鍵字：{hot_str}\n"
             f"📌 精選焦點（完整清單已更新至「新聞播報」分頁）：\n{top_lines}{ticker_note}"
         )
         return SkillResult(True, msg, data={"news_broadcast": payload})
@@ -6785,7 +6781,10 @@ from core.base_skill import BaseSkill, RiskLevel, SkillResult
 
 class StockReportSkill(BaseSkill):
     name = "analyze_stock_and_news"
-    description = "使用滑動視窗均線、線段樹與動態規劃最大回撤分析指定股票走勢，並透過 TF-IDF 篩選相關國際財經新聞"
+    description = (
+        "向 Yahoo Finance 抓取近 60 日收盤價，計算滑動均線與動態規劃最大回撤（僅供指標觀察，非投資建議），"
+        "並透過 Google News RSS TF-IDF 篩選相關新聞"
+    )
     risk_level = RiskLevel.LOW
     parameters_schema: ClassVar[dict[str, Any]] = {
         "ticker": "string: 股票代號，例如 2330.TW, 2454.TW, NVDA, AAPL",
@@ -6802,24 +6801,43 @@ class StockReportSkill(BaseSkill):
         report = analyzer.analyze_ticker(norm_ticker, display_name)
         raw = report["raw"]
 
+        if not report.get("ok"):
+            err = report.get("error") or "無法取得歷史收盤價"
+            msg = (
+                f"⚠️ 無法取得 {report['name']} 的 Yahoo Finance 真實報價：{err}\n"
+                "（系統不會以亂數編造股價或投資建議，請確認股票代號正確且網路連線正常。）"
+            )
+            return SkillResult(
+                False,
+                msg,
+                data={
+                    "summary": f"⚠️ {report['name']} 報價抓取失敗（未產生模擬價格）",
+                    "stocks": [report],
+                    "report": report,
+                },
+            )
+
         news_query = f"{display_name or norm_ticker} {norm_ticker} 半導體 股市 科技"
         news_hits = NewsAnalyzer().rank_top_k_tfidf(query=news_query, top_k=2)
-        news_str = "\n".join([f"  • {title}" for _, title in news_hits]) or "  • 暫無相關焦點新聞"
+        news_str = (
+            "\n".join([f"  • {title}" for _, title in news_hits])
+            or "  • 暫無符合條件的 Google News RSS 新聞（或目前離線）"
+        )
 
         msg = (
-            f"📈 {report['name']} 分析完成：\n"
-            f"• 最新價位：{report['price']}\n"
-            f"• 均線訊號：{report['ma']}\n"
-            f"• 20日線段樹區間：{raw['range_20d_low']} ~ {raw['range_20d_high']}\n"
-            f"• DP 最大回撤：{raw['max_drawdown_pct']}%（區間最大波段漲幅 {raw['best_swing_gain_pct']}%）\n"
-            f"📰 TF-IDF 焦點情勢：\n{news_str}"
+            f"📈 {report['name']} 技術指標查詢完成（資料來源：Yahoo Finance 近 60 日收盤價，僅供學習參考、非投資建議）：\n"
+            f"• 最新收盤：{report['price']}\n"
+            f"• 均線觀察：{report['ma']}\n"
+            f"• 近 20 日區間：{raw['range_20d_low']} ~ {raw['range_20d_high']}\n"
+            f"• 60 日最大回撤：{raw['max_drawdown_pct']}%（區間最大單次波段漲幅 {raw['best_swing_gain_pct']}%）\n"
+            f"📰 Google News RSS 相關標題：\n{news_str}"
         )
-        headline = news_hits[0][1] if news_hits else "已完成技術指標掃描"
+        headline = news_hits[0][1] if news_hits else "已完成收盤價指標計算"
         return SkillResult(
             True,
             msg,
             data={
-                "summary": f"已完成 {report['name']} 技術指標分析｜焦點：{headline}",
+                "summary": f"已完成 {report['name']} 指標查詢｜相關新聞：{headline}",
                 "stocks": [report],
                 "report": report,
             },
@@ -6976,11 +6994,13 @@ class WatchlistSkill(BaseSkill):
 """核心演算法與資料結構自動化單元測試（支援 `python test_algorithms.py` 或 `python -m unittest`）"""
 
 import ast
+import os
 import random
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from agent.dag_planner import DAGPlanner
 from agent.invoker import CommandInvoker
@@ -7088,6 +7108,36 @@ class TestStockSlidingWindowAndDP(unittest.TestCase):
                 best_gain = max(best_gain, gain)
         self.assertEqual(got_gain, round(best_gain * 100.0, 2))
         self.assertLessEqual(buy_i, sell_i)
+
+    def test_invalid_ticker_and_offline_never_fabricate_prices(self):
+        """查無代號（如 NOTAREALSTOCK）或離線時必須明確提示失敗，絕不生成隨機假股價或投資建議"""
+        StockAnalyzer._price_cache.clear()
+        StockAnalyzer._fail_until = 0.0
+        analyzer = StockAnalyzer()
+
+        # 1. 離線模式絕不編造假股價
+        with patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "1"}):
+            self.assertEqual(StockAnalyzer.fetch_prices("2330.TW"), [])
+            rep_offline = analyzer.analyze_ticker("NOTAREALSTOCK")
+            self.assertFalse(rep_offline["ok"])
+            self.assertEqual(rep_offline["price"], "無法取得報價")
+            self.assertNotIn("偏多續抱", rep_offline["advice"])
+            self.assertNotIn("防禦觀望", rep_offline["advice"])
+
+        # 2. 模擬 Yahoo Finance 查無代號（LookupError），不可回傳假價格且不可觸發全域斷網冷卻
+        with (
+            patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "0"}),
+            patch.object(
+                StockAnalyzer,
+                "_fetch_yahoo_chart_prices",
+                side_effect=LookupError("Yahoo Finance 查無股票代號「NOTAREALSTOCK」"),
+            ),
+        ):
+            rep_bad = analyzer.analyze_ticker("NOTAREALSTOCK")
+            self.assertFalse(rep_bad["ok"])
+            self.assertEqual(rep_bad["price"], "無法取得報價")
+            self.assertIn("查無股票代號", rep_bad["advice"])
+            self.assertEqual(StockAnalyzer._fail_until, 0.0)
 
 
 class TestScheduleOptimizer(unittest.TestCase):
@@ -7309,6 +7359,19 @@ class TestNewsDeduplicationAndTFIDF(unittest.TestCase):
 
         hot = NewsAnalyzer.extract_hot_keywords(articles, top_k=5)
         self.assertTrue(len(hot) > 0)
+
+    def test_offline_rss_never_returns_fake_news(self):
+        """離線或無法連線 Google News RSS 時必須回傳空清單並明確標示失敗，不顯示寫死假新聞"""
+        NewsAnalyzer._cached_corpus.clear()
+        NewsAnalyzer._cache_timestamp = 0.0
+        NewsAnalyzer._fail_until = 0.0
+        with patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "1"}):
+            payload = NewsAnalyzer().build_daily_broadcast()
+            self.assertFalse(payload["is_live"])
+            self.assertEqual(payload["articles"], [])
+            self.assertEqual(payload["total_scraped"], 0)
+            self.assertIn("離線", payload["error"])
+            self.assertIn("假新聞", payload["broadcast_script"])
 
 
 class _DummyUndoableSkill(BaseSkill):
@@ -7706,11 +7769,11 @@ from PyQt6.QtWidgets import (
 
 
 class ConfirmDialog(QDialog):
-    """高風險電腦操作確認視窗（支援大量檔案預覽捲動顯示）"""
+    """高風險本機檔案操作確認視窗（目前用於資料夾分類整理前之 Dry-Run 預覽確認）"""
 
     def __init__(self, warning_text: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("AI 電腦操作安全確認")
+        self.setWindowTitle("高風險本機檔案操作確認")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.setMinimumWidth(480)
         self.setMaximumHeight(540)
@@ -8175,8 +8238,8 @@ class MainWindow(QMainWindow):
         quick_layout = QHBoxLayout()
         quick_layout.setSpacing(8)
         quick_cmds = [
-            ("📰 今日新聞", "幫我用大數據抓取並播報今日焦點新聞"),
-            ("📈 股市簡報", "幫我產出今日股市簡報並聊聊重點"),
+            ("📰 RSS 新聞", "幫我抓取今日 Google News RSS 新聞"),
+            ("📈 股市指標", "幫我更新自選股技術指標摘要"),
             ("📅 匯報行程", "幫我匯報今天的行程"),
             ("🗂️ 整理桌面", "幫我整理桌面"),
             ("↩️ 復原", "__UNDO__"),
@@ -8225,12 +8288,12 @@ class MainWindow(QMainWindow):
         banner_row = QHBoxLayout()
         banner_row.setSpacing(8)
         self.briefing_summary = QLabel(
-            "✨ 點右側「立即更新簡報」即可平行抓取所有自選股最新行情、均線與最大回撤分析！"
+            "📈 資料來源：Yahoo Finance 近 60 日收盤價（僅供技術指標觀察，非投資建議；查無代號或斷網將明確提示失敗，不產生假股價）"
         )
         self.briefing_summary.setObjectName("BriefingBanner")
         self.briefing_summary.setWordWrap(True)
 
-        refresh_btn = QPushButton("🔄 立即更新簡報")
+        refresh_btn = QPushButton("🔄 更新報價與指標")
         refresh_btn.setObjectName("PrimaryBtn")
         refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_btn.clicked.connect(self._trigger_manual_briefing)
@@ -8240,7 +8303,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(banner_row)
 
         # ---- 自選股管理列 ----
-        stock_title = QLabel("📈 自選股即時技術指標（可自由增減追蹤標的）")
+        stock_title = QLabel("📈 自選股技術指標觀察（可自由增減 Yahoo Finance 追蹤標的）")
         stock_title.setObjectName("SectionTitle")
         layout.addWidget(stock_title)
 
@@ -8273,7 +8336,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(watchlist_bar)
 
         self.stock_table = self._create_table(
-            ["標的名稱", "現價 / 漲跌", "滑動均線 (MA5/MA20)", "最大回撤 / 建議"],
+            [
+                "標的名稱",
+                "收盤價 / 漲跌",
+                "滑動均線 (MA5/MA20)",
+                "最大回撤 / 區間觀察（非投資建議）",
+            ],
             row_height=40,
         )
         layout.addWidget(self.stock_table, 1)
@@ -8399,7 +8467,7 @@ class MainWindow(QMainWindow):
     def _build_news_tab(self) -> QWidget:
         tab, layout = self._create_tab_page()
 
-        # 控制列：頻道篩選 + 關鍵字搜尋 + 大數據抓取 + 小精靈跑馬燈 / 停止
+        # 控制列：頻道篩選 + 關鍵字搜尋 + 抓取 6 頻道 Google News RSS + 小精靈跑馬燈 / 停止
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
 
@@ -8410,13 +8478,13 @@ class MainWindow(QMainWindow):
 
         self.news_query_input = QLineEdit()
         self.news_query_input.setPlaceholderText(
-            "輸入關鍵字篩選大數據新聞（如：AI、台積電、美股、天氣）..."
+            "輸入關鍵字篩選 Google News RSS 新聞（如：AI、台積電、美股、天氣）..."
         )
         self.news_query_input.returnPressed.connect(
             lambda: self._trigger_news_fetch(auto_ticker=False, force_refresh=False)
         )
 
-        fetch_btn = QPushButton("📡 大數據抓取")
+        fetch_btn = QPushButton("📡 抓取 RSS 新聞")
         fetch_btn.setObjectName("PrimaryBtn")
         fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         fetch_btn.clicked.connect(
@@ -8440,17 +8508,17 @@ class MainWindow(QMainWindow):
         ctrl_row.addWidget(stop_btn)
         layout.addLayout(ctrl_row)
 
-        # 大數據抓取統計與熱詞排行卡片
+        # RSS 抓取統計與高頻關鍵字卡片
         self.news_stats_label = QLabel(
-            "📡 點「大數據抓取」同步掃描 6 大新聞頻道（頭條／台灣／財經／科技／國際／生活），自動去重與挖掘今日熱詞！"
+            "📡 點「抓取 RSS 新聞」平行讀取 6 個 Google News RSS 頻道（頭條／台灣／財經／科技／國際／生活），並做標題去重與詞頻統計（離線不顯示假新聞）。"
         )
         self.news_stats_label.setObjectName("BriefingBanner")
         self.news_stats_label.setWordWrap(True)
         layout.addWidget(self.news_stats_label)
 
-        # 主播播報稿區
+        # 文字摘要區
         script_title = QLabel(
-            "📰 AI 主播每日新聞文字播報稿（按「小精靈跑馬燈」可讓桌面小精靈輪播頭條）"
+            "📰 Google News RSS 文字摘要稿（按「小精靈跑馬燈」可讓桌面小精靈輪播頭條）"
         )
         script_title.setObjectName("SectionTitle")
         layout.addWidget(script_title)
@@ -8460,12 +8528,12 @@ class MainWindow(QMainWindow):
         self.news_script_box.setReadOnly(True)
         self.news_script_box.setMaximumHeight(125)
         self.news_script_box.setPlaceholderText(
-            "按下「📡 大數據抓取」或對 AI 說「播報今日新聞」後，這裡會自動生成主播播報稿..."
+            "按下「📡 抓取 RSS 新聞」或對 AI 說「抓今日新聞」後，這裡會顯示 6 頻道 Google News RSS 摘要..."
         )
         layout.addWidget(self.news_script_box)
 
-        # 精選大數據新聞排行榜表格
-        list_title = QLabel("🔥 大數據去重與熱度精選新聞（雙擊任一列直接用瀏覽器開啟原文）")
+        # 去重後新聞列表表格
+        list_title = QLabel("🔥 Google News RSS 去重與熱度清單（雙擊任一列直接用瀏覽器開啟原文）")
         list_title.setObjectName("SectionTitle")
         layout.addWidget(list_title)
 
@@ -8846,11 +8914,13 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.quit()
 
-    # ---------------- 大數據新聞抓取與小精靈跑馬燈播報 ----------------
+    # ---------------- 6 頻道 Google News RSS 抓取與小精靈跑馬燈 ----------------
     def _trigger_news_fetch(self, auto_ticker: bool = False, force_refresh: bool = False):
         category = str(self.news_category_box.currentData() or "全部")
         query = self.news_query_input.text().strip()
-        self.news_stats_label.setText("⏳ 正在平行抓取 6 大頻道即時新聞並進行去重與熱詞分析...")
+        self.news_stats_label.setText(
+            "⏳ 正在平行抓取 6 個 Google News RSS 頻道並做標題去重與關鍵字統計..."
+        )
         if self.daily_cron is not None:
             self.daily_cron.trigger_news_async(
                 category=category,
@@ -8863,7 +8933,7 @@ class MainWindow(QMainWindow):
             payload = NewsAnalyzer().build_daily_broadcast(
                 category=category, query=query, top_k=15, force_refresh=force_refresh
             )
-            payload["auto_ticker"] = auto_ticker
+            payload["auto_ticker"] = auto_ticker and bool(payload.get("is_live"))
             payload["switch_tab"] = True
             self._on_news_broadcast_ready(payload)
 
@@ -8872,12 +8942,21 @@ class MainWindow(QMainWindow):
         total = data.get("total_scraped", 0)
         unique = data.get("unique_count", 0)
         ts = data.get("timestamp", "")
-        hot_kws = data.get("hot_keywords", [])
-        hot_str = "  ".join([f"#{w}({c})" for w, c in hot_kws[:7]]) or "暫無熱詞"
-        self.news_stats_label.setText(
-            f"📊 【{ts} 大數據彙整】6 頻道共抓取 {total} 則 → 語意去重 {unique} 則獨立焦點\n"
-            f"🔥 今日熱詞排行：{hot_str}"
-        )
+        is_live = data.get("is_live", bool(data.get("articles")))
+        err_msg = str(data.get("error") or "")
+
+        if not is_live:
+            self.news_stats_label.setText(
+                f"⚠️ 【{ts} Google News RSS 抓取失敗】{err_msg or '無法連線至 Google News RSS。'}\n"
+                "（系統未顯示寫死的假新聞，請檢查網路連線後重試。）"
+            )
+        else:
+            hot_kws = data.get("hot_keywords", [])
+            hot_str = "  ".join([f"#{w}({c})" for w, c in hot_kws[:7]]) or "暫無高頻詞"
+            self.news_stats_label.setText(
+                f"📊 【{ts} Google News RSS】6 頻道共抓取 {total} 則 → 標題去重 {unique} 則獨立新聞\n"
+                f"🔥 高頻關鍵字：{hot_str}"
+            )
 
         script = str(data.get("broadcast_script", ""))
         self.news_script_box.setPlainText(script)
@@ -8904,10 +8983,12 @@ class MainWindow(QMainWindow):
         if data.get("switch_tab"):
             self.tabs.setCurrentIndex(3)
 
-        if data.get("auto_ticker") or data.get("auto_speak"):
+        if not is_live or not articles:
+            self.mascot.set_state("idle", "目前無法連線抓 RSS 新聞喔 ⚠️")
+        elif data.get("auto_ticker") or data.get("auto_speak"):
             self._start_mascot_ticker(data)
         else:
-            self.mascot.set_state("happy", f"抓完 {total} 則新聞囉！📰")
+            self.mascot.set_state("happy", f"已抓取 {total} 則 RSS 新聞 📰")
 
     def _open_news_tab(self):
         self.tabs.setCurrentIndex(3)
@@ -9672,9 +9753,9 @@ class MascotWidget(QWidget):
             "QMenu::item:selected { background-color: #89B4FA; color: #11111B; }"
             "QMenu::separator { height: 1px; background: #313244; margin: 4px 8px; }"
         )
-        open_act = menu.addAction("💬 開啟 AI 控制台")
-        brief_act = menu.addAction("📊 立即產出每日情報簡報")
-        news_act = menu.addAction("📰 立即播報每日大數據新聞")
+        open_act = menu.addAction("💬 開啟主視窗")
+        brief_act = menu.addAction("📊 立即更新每日摘要（股市指標與行程）")
+        news_act = menu.addAction("📰 立即抓取 Google News RSS 新聞")
         checkin_act = menu.addAction("☀️ 立即測試 09:00 每日行程詢問")
         menu.addSeparator()
 

@@ -11,7 +11,10 @@ from unittest.mock import patch
 
 from agent.dag_planner import DAGPlanner
 from agent.invoker import CommandInvoker
-from agent.memory import CircularChatQueue, InvertedIndex, LRUCache
+from agent.memory import CircularChatQueue, InvertedIndex, LRUCache, MemoryManager
+from agent.offline_planner import OfflinePlanner
+from agent.registry import SkillRegistry
+from agent.worker import AgentWorker
 from analytics.news_fetcher import NewsAnalyzer, NewsArticle
 from analytics.schedule_optimizer import ScheduleOptimizer, TaskItem
 from analytics.stock_analyzer import MinMaxSegmentTree, StockAnalyzer
@@ -435,6 +438,57 @@ class TestCommandInvokerAndDIP(unittest.TestCase):
         self.assertTrue(rd1.success)
         self.assertEqual(rd1.message, "ran:injected:42")
         self.assertEqual(inv.redo_count, 0)
+
+    def test_local_clock_builtin_and_gemini_prompt_injection(self):
+        """驗證本機系統時間可即時回覆，且會正確注入 Gemini 提示詞而不被 LRU 快取"""
+        from datetime import datetime
+
+        from core.signals import SignalBridge
+
+        reg = SkillRegistry("skills")
+        inv = CommandInvoker()
+        mem = MemoryManager()
+        offline = OfflinePlanner(reg, inv, mem)
+
+        now = datetime.now()
+        # 1. 純問時間／日期由本機即時讀取電腦時鐘回覆且不進快取
+        for q in ("現在幾點", "現在幾點了？", "今天幾號", "今天星期幾", "time"):
+            res = offline.plan_builtin_only(q)
+            self.assertIsNotNone(res, f"應由本機即時回覆時間查詢：{q}")
+            assert res is not None
+            self.assertIn(f"{now.year} 年 {now.month:02d} 月 {now.day:02d} 日", res["reply"])
+            self.assertFalse(res.get("cacheable", True))
+            self.assertFalse(AgentWorker._is_cacheable(q))
+
+        # 2. 複合時間問題不誤攔截，改交由已注入本機時間的 Gemini 回答
+        self.assertIsNone(offline.plan_builtin_only("現在幾點？距離晚上7點吃飯還有多久？"))
+        self.assertFalse(AgentWorker._is_cacheable("現在幾點？距離晚上7點吃飯還有多久？"))
+
+        # 3. 驗證 _call_gemini_direct_chat 與 _call_gemini_planner 皆把本機電腦時間注入送往模型的內容
+        captured_prompts: list[str] = []
+
+        class _FakeResponse:
+            text = '{"reply": "測試回覆", "tasks": []}'
+            candidates = ()
+
+        class _FakeModels:
+            def generate_content(self, *, model: str, contents: str, config: Any = None):
+                captured_prompts.append(contents)
+                return _FakeResponse()
+
+        class _FakeClient:
+            models = _FakeModels()
+
+        worker = AgentWorker("現在幾點？離 18:00 還有多久", SignalBridge(), reg, inv, mem)
+        with patch("agent.worker._get_cached_client", return_value=(_FakeClient(), None)):
+            worker._call_gemini_direct_chat("fake-key", "現在幾點？離 18:00 還有多久")
+            worker._call_gemini_planner("fake-key", "幫我依現在時間排晚上的行程")
+
+        today_iso = f"{now.year}-{now.month:02d}-{now.day:02d}"
+        self.assertEqual(len(captured_prompts), 2)
+        for sent in captured_prompts:
+            self.assertIn("本機電腦目前真實時間：", sent)
+            self.assertIn(today_iso, sent)
 
     def test_dip_zero_reverse_imports(self):
         """AST 靜態檢查：core/ 與 agent/ 絕不反向 import skills/ 或 ui/"""
