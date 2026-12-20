@@ -185,13 +185,19 @@ class MascotWidget(QWidget):
         self.update()
 
     def _load_assistant_pixmap(self) -> QPixmap | None:
-        """載入漂亮小助理高解析透明立繪（優先採用使用者自訂圖片，否則載入內建精緻二次元立繪）"""
+        """載入漂亮小助理高解析透明立繪（若自訂路徑權限受限或隨身碟已拔除，安全退回內建立繪不閃退）"""
         custom = self._store.get_custom_assistant_image()
         for candidate in (Path(custom) if custom else None, self.DEFAULT_ASSISTANT_SPRITE):
-            if candidate is not None and candidate.is_file():
-                pix = QPixmap(str(candidate))
-                if not pix.isNull():
-                    return pix
+            if candidate is None:
+                continue
+            try:
+                if not candidate.is_file():
+                    continue
+            except OSError:
+                continue
+            pix = QPixmap(str(candidate))
+            if not pix.isNull():
+                return pix
         return None
 
     def _sync_widget_size(self):

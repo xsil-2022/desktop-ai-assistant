@@ -35,7 +35,12 @@ class GoogleCalendarSkill(BaseSkill):
 
         raw_url = str(params.get("ics_url") or "").strip()
         if raw_url:
-            store.save_google_calendar_url(GoogleCalendarSync.normalize_ics_url(raw_url))
+            norm_input_url = GoogleCalendarSync.normalize_ics_url(raw_url)
+            try:
+                GoogleCalendarSync.validate_ics_url(norm_input_url)
+            except ValueError as exc:
+                return SkillResult(False, f"⚠️ Google 日曆 iCal 網址無效：{exc}")
+            store.save_google_calendar_url(norm_input_url)
 
         if action == "open":
             webbrowser.open(GOOGLE_CALENDAR_HOME_URL)
@@ -44,13 +49,17 @@ class GoogleCalendarSkill(BaseSkill):
         if action == "add_web":
             title = str(params.get("title") or "").strip()
             start_time = str(params.get("start_time") or "").strip()
-            duration_min = max(15, int(params.get("duration_min") or 60))
+            duration_min = ScheduleOptimizer.parse_duration_min(
+                params.get("duration_min"), default=60
+            )
             if not title:
                 saved = store.get_custom_tasks()
                 if saved:
                     title = str(saved[0].get("name", "今日行程"))
                     start_time = start_time or str(saved[0].get("start_time", "09:00"))
-                    duration_min = int(saved[0].get("duration_min", 60))
+                    duration_min = ScheduleOptimizer.parse_duration_min(
+                        saved[0].get("duration_min"), default=60
+                    )
                 else:
                     title = "今日重點行程"
             url = GoogleCalendarSync.build_add_event_url(

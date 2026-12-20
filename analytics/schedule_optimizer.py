@@ -28,6 +28,95 @@ class ScheduleOptimizer:
         3: "🌿 輕鬆彈性",
     }
 
+    _ZH_DIGITS: ClassVar[dict[str, int]] = {
+        "零": 0,
+        "一": 1,
+        "二": 2,
+        "兩": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+        "十": 10,
+    }
+
+    @classmethod
+    def safe_int(
+        cls,
+        raw: Any,
+        default: int,
+        min_val: int | None = None,
+        max_val: int | None = None,
+    ) -> int:
+        """容錯整數解析：支援 '12'、'10則'、'十則'、浮點數或 None，絕不拋出 ValueError"""
+        val: int | None = None
+        if isinstance(raw, bool):
+            val = default
+        elif isinstance(raw, (int, float)):
+            val = int(raw)
+        elif raw is not None:
+            text = str(raw).strip()
+            m_num = re.search(r"-?\d+(?:\.\d+)?", text)
+            if m_num:
+                val = int(float(m_num.group(0)))
+            elif text:
+                for ch, num in cls._ZH_DIGITS.items():
+                    if ch in text:
+                        val = num
+                        break
+        if val is None:
+            val = default
+        if min_val is not None:
+            val = max(min_val, val)
+        if max_val is not None:
+            val = min(max_val, val)
+        return val
+
+    @classmethod
+    def parse_duration_min(
+        cls,
+        raw: Any,
+        default: int = 60,
+        min_val: int = 15,
+        max_val: int = 1440,
+    ) -> int:
+        """容錯時長解析：支援 60、'60分鐘'、'90m'、'1小時'、'1.5小時'、'半小時' 等格式"""
+        if raw is None or isinstance(raw, bool):
+            return max(min_val, min(max_val, default))
+        if isinstance(raw, (int, float)):
+            return max(min_val, min(max_val, int(raw)))
+        text = str(raw).strip().lower()
+        if not text:
+            return max(min_val, min(max_val, default))
+        if "半小時" in text or "半鐘頭" in text:
+            return max(min_val, min(max_val, 30))
+        m_hr = re.search(r"(\d+(?:\.\d+)?)\s*(?:小時|鐘頭|hr|hrs|hour|hours)", text)
+        if m_hr:
+            mins = round(float(m_hr.group(1)) * 60)
+            return max(min_val, min(max_val, mins))
+        return cls.safe_int(text, default=default, min_val=min_val, max_val=max_val)
+
+    @classmethod
+    def parse_priority(cls, raw: Any, default: int = 2) -> int:
+        """容錯優先度解析：支援 1|2|3 或 '高'/'中'/'低'/'high'/'low' 等文字標籤"""
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw if raw in (1, 2, 3) else default
+        if raw is not None:
+            text = str(raw).strip().lower()
+            if text in ("1", "高", "優先", "緊急", "重要", "high", "urgent", "p1"):
+                return 1
+            if text in ("2", "中", "適度", "普通", "medium", "normal", "p2"):
+                return 2
+            if text in ("3", "低", "一般", "輕鬆", "彈性", "low", "easy", "p3"):
+                return 3
+            m = re.search(r"[123]", text)
+            if m:
+                return int(m.group(0))
+        return default
+
     @staticmethod
     def _fmt_time(total_minutes: int) -> str:
         hh = (total_minutes // 60) % 24
@@ -55,8 +144,13 @@ class ScheduleOptimizer:
                 return hh * 60 + mm
             return None
 
-        # 中文口語時間（如「早上8點半」、「下午3點15分」、「晚上7點」）
-        m_zh = re.search(r"(\d{1,2})\s*[點時](?:\s*(半|\d{1,2})\s*分?)?", text)
+        # 中文口語時間（如「早上8點半」、「下午3點15分」、「晚上7點」），排除「第2點／3點重點／點心」等非時間語境
+        m_zh = re.search(
+            r"(?<![第共有這那幾列講])(\d{1,2})\s*[點時]"
+            r"(?!重點|筆記|意見|建議|結論|要求|事項|問題|原因|原則|心得|看法|想法|心)"
+            r"(?:\s*(半|\d{1,2})\s*分?)?",
+            text,
+        )
         if m_zh:
             hh = int(m_zh.group(1))
             min_tok = m_zh.group(2)
@@ -68,6 +162,29 @@ class ScheduleOptimizer:
             if 0 <= hh <= 23 and 0 <= mm <= 59:
                 return hh * 60 + mm
         return None
+
+    @classmethod
+    def extract_inline_time_str(cls, task_title: str) -> str:
+        """從自然語言待辦標題擷取明確開始時間（避免把『複習第2點筆記／整理3點重點』誤判成凌晨 02:00）"""
+        text = str(task_title or "").strip()
+        if not text:
+            return ""
+        # 1. 明確 HH:MM（前後非數字）
+        m_colon = re.search(
+            r"(?:早上|上午|中午|下午|傍晚|晚上|晚間|凌晨)?\s*(?<!\d)\d{1,2}\s*[:：]\s*\d{2}(?!\d)",
+            text,
+        )
+        if m_colon:
+            return cls.normalize_time_str(m_colon.group(0))
+        # 2. 帶有時段詞（早上／下午／晚上等）或位於句首的「X點(半/Y分)」
+        m_period = re.search(
+            r"(?:(?:早上|上午|中午|下午|傍晚|晚上|晚間|凌晨)\s*\d{1,2}\s*[點時](?:\s*(?:半|\d{1,2})\s*分?)?)"
+            r"|(?:^\s*(?<![第共有])(\d{1,2})\s*[點時](?!重點|筆記|意見|建議|結論|要求|事項|問題|原因|原則|心得|心)(?:\s*(?:半|\d{1,2})\s*分?)?)",
+            text,
+        )
+        if m_period:
+            return cls.normalize_time_str(m_period.group(0))
+        return ""
 
     @classmethod
     def normalize_time_str(cls, raw: Any) -> str:
@@ -364,12 +481,12 @@ class ScheduleOptimizer:
             TaskItem(
                 task_id=f"{prefix}{i}",
                 name=name,
-                duration_min=max(15, int(item.get("duration_min", 60))),
-                priority=prio if (prio := int(item.get("priority", 2))) in (1, 2, 3) else 2,
+                duration_min=cls.parse_duration_min(item.get("duration_min"), default=60),
+                priority=cls.parse_priority(item.get("priority"), default=2),
                 start_min=cls.parse_time_str(item.get("start_time")),
             )
             for i, item in enumerate(records)
-            if (name := str(item.get("name", "")).strip())
+            if isinstance(item, dict) and (name := str(item.get("name", "")).strip())
         ]
         return tasks or cls.get_default_tasks()
 
@@ -393,9 +510,14 @@ class ScheduleOptimizer:
             s_min = int(m.group(1)) * 60 + int(m.group(2))
             e_min = int(m.group(3)) * 60 + int(m.group(4))
             label = f"{r['time']}「{r['task']}」"
-            if s_min <= now_min < e_min and current_item is None:
+            is_active = (
+                (s_min <= now_min < e_min)
+                if e_min > s_min
+                else (now_min >= s_min or now_min < e_min)
+            )
+            if is_active and current_item is None:
                 current_item = label
-            elif s_min >= now_min and next_item is None:
+            elif s_min > now_min and next_item is None:
                 next_item = label
 
         lines = [f"  • {r['time']}｜{r['task']}（{r['priority']}）" for r in rows]

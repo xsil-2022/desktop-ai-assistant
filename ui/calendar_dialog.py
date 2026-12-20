@@ -1,4 +1,5 @@
 import contextlib
+import os
 import subprocess
 import sys
 import threading
@@ -219,10 +220,16 @@ class GoogleCalendarDialog(QDialog):
             return
         raw = self.ics_url_input.text().strip()
         norm = GoogleCalendarSync.normalize_ics_url(raw)
-        self.store.save_google_calendar_url(norm)
         if not norm:
+            self.store.save_google_calendar_url("")
             self.status_label.setText("🗑️ 已清除 Google 日曆 iCal 同步網址。")
             return
+        try:
+            norm = GoogleCalendarSync.validate_ics_url(norm)
+        except ValueError as exc:
+            self.status_label.setText(f"⚠️ {exc}")
+            return
+        self.store.save_google_calendar_url(norm)
         self.ics_url_input.setText(norm)
         self.status_label.setText("⏳ 正在背景從 Google 日曆抓取今日活動（畫面可照常操作）...")
         self._set_sync_ui_busy(True)
@@ -290,7 +297,12 @@ class GoogleCalendarDialog(QDialog):
         out_path, count = GoogleCalendarSync.export_schedule_to_ics(rows)
         webbrowser.open(GOOGLE_CALENDAR_IMPORT_URL)
         if sys.platform == "win32":
-            subprocess.Popen(["explorer.exe", f"/select,{out_path}"])
+            # 若路徑本身包含逗號，explorer /select, 會解析錯位，改為安全開啟所在資料夾
+            if "," in str(out_path):
+                with contextlib.suppress(OSError):
+                    os.startfile(str(out_path.parent))
+            else:
+                subprocess.Popen(["explorer.exe", f"/select,{out_path}"])
         self.status_label.setText(
             f"✅ 已匯出共 {count} 筆行程至 {out_path.name}，並開啟 Google 日曆匯入頁與檔案位置！"
         )

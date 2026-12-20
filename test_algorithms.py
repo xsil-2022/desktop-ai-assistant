@@ -3,8 +3,10 @@
 import ast
 import os
 import random
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -15,10 +17,16 @@ from agent.memory import CircularChatQueue, InvertedIndex, LRUCache, MemoryManag
 from agent.offline_planner import OfflinePlanner
 from agent.registry import SkillRegistry
 from agent.worker import AgentWorker
+from analytics.google_calendar import GoogleCalendarSync
 from analytics.news_fetcher import NewsAnalyzer, NewsArticle
 from analytics.schedule_optimizer import ScheduleOptimizer, TaskItem
 from analytics.stock_analyzer import MinMaxSegmentTree, StockAnalyzer
+from analytics.user_store import UserPreferencesStore
 from core.base_skill import BaseSkill, SkillResult
+from skills.os_organize_files import OrganizeFilesSkill
+from skills.skill_google_calendar import GoogleCalendarSkill
+from skills.skill_news_broadcast import DailyNewsBroadcastSkill
+from skills.skill_schedule import DailyScheduleSkill
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -507,6 +515,152 @@ class TestCommandInvokerAndDIP(unittest.TestCase):
                         imported.add(node.module.split(".")[0])
                 leaked = imported & forbidden
                 self.assertFalse(leaked, f"{py_file.name} 違反 DIP，反向引入了 {leaked}")
+
+
+class TestSecurityAndRegressionGuards(unittest.TestCase):
+    """安全邊界、容錯解析、TOCTOU 鎖定、SSRF 與日曆時區／EXDATE 回歸測試"""
+
+    def test_tolerant_numeric_and_inline_time_parsing(self):
+        # 1. LLM 帶單位字串與中文優先度不崩潰
+        entry = DailyScheduleSkill._parse_task_entry(
+            {"name": "運動", "duration_min": "1.5小時", "priority": "高"}, 0
+        )
+        assert entry is not None
+        self.assertEqual(entry["duration_min"], 90)
+        self.assertEqual(entry["priority"], 1)
+
+        with patch.dict(os.environ, {"GEMINI_OFFLINE_ONLY": "1"}):
+            news_res = DailyNewsBroadcastSkill().execute({"top_k": "十則"})
+            self.assertFalse(news_res.success)
+
+        with patch("webbrowser.open"):
+            cal_res = GoogleCalendarSkill().execute(
+                {"action": "add_web", "title": "討論", "duration_min": "1小時"}
+            )
+            self.assertTrue(cal_res.success)
+
+        # 2. 「第2點筆記／3點重點／點心」不得被誤判成凌晨 02:00 / 03:00 固定時間
+        for title in ("複習第2點筆記", "整理3點重點", "買下午茶點心", "讀書2小時"):
+            parsed = DailyScheduleSkill._parse_task_entry(title, 0)
+            assert parsed is not None
+            self.assertNotIn("start_time", parsed, f"{title} 不應被誤判為固定時間：{parsed}")
+
+        # 明確時段仍正常擷取
+        afternoon = DailyScheduleSkill._parse_task_entry("下午2點半跟老師開會", 0)
+        assert afternoon is not None
+        self.assertEqual(afternoon.get("start_time"), "14:30")
+
+    def test_homonymous_tasks_remove_and_update_single_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = UserPreferencesStore(Path(tmp) / "prefs.json")
+            store.add_custom_task("吃藥", duration_min=15, priority=1, start_time="08:00")
+            store.add_custom_task("吃藥", duration_min=15, priority=1, start_time="21:00")
+
+            # 更新 21:00 那筆不應動到 08:00
+            ok_upd, after_upd = store.update_custom_task_time(
+                "吃藥", start_time="21:30", duration_min=20, match_start_time="21:00"
+            )
+            self.assertTrue(ok_upd)
+            self.assertEqual([t["start_time"] for t in after_upd], ["08:00", "21:30"])
+
+            # 刪除 21:30 那筆後，08:00 那筆必須保留
+            ok_rm, remaining = store.remove_custom_task("吃藥", start_time="21:30")
+            self.assertTrue(ok_rm)
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["start_time"], "08:00")
+
+    def test_organize_protected_paths_and_toctou_lock(self):
+        for protected in (
+            PROJECT_ROOT,
+            PROJECT_ROOT / "agent",
+            PROJECT_ROOT / ".venv",
+            PROJECT_ROOT / ".git",
+            Path.home(),
+            Path.home() / "AppData",
+        ):
+            self.assertTrue(
+                OrganizeFilesSkill._is_protected_path(protected),
+                f"敏感路徑未被攔截：{protected}",
+            )
+
+        # TOCTOU：preview 核准後才插進來的新檔案不可在 execute 時被偷搬走
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "approved.txt").write_text("ok", encoding="utf-8")
+            sk = OrganizeFilesSkill(history_path=d / "hist.json")
+            prev = sk.preview({"target_dir": str(d)})
+            assert prev is not None and prev.success
+
+            (d / "unapproved.pdf").write_text("later", encoding="utf-8")
+            exe = sk.execute({"target_dir": str(d)})
+            self.assertTrue(exe.success)
+            self.assertTrue((d / "unapproved.pdf").exists(), "未經預覽核准的檔案不應被搬移")
+            self.assertFalse((d / "approved.txt").exists())
+
+    def test_ast_nested_pow_dos_and_routing_precision(self):
+        off = OfflinePlanner(SkillRegistry(), CommandInvoker(), MemoryManager())
+        for bomb in ("算一下 (999999 ** 999) ** 999", "算一下 (10 ** 200) ** 200"):
+            res = off.plan(bomb)
+            self.assertIn("算式無法計算", res["reply"])
+
+        for q in ("現在電腦時間幾點", "今天幾月幾號星期幾", "現在幾點半", "what time is it"):
+            self.assertIsNotNone(off.plan_builtin_only(q), f"漏接本機時間查詢：{q}")
+
+        for normal_chat in (
+            "晚餐想吃雞排配珍奶",
+            "同事上班都在摸魚",
+            "我多益考了 900 分，朋友考 1200",
+            "2026 新年快樂",
+            "最近失眠都睡不著，好想睡覺",
+        ):
+            self.assertFalse(
+                AgentWorker._might_need_local_tool(normal_chat),
+                f"一般對話誤觸工具規劃器：{normal_chat}",
+            )
+        self.assertTrue(AgentWorker._might_need_local_tool("幫我查 2330.TW 走勢"))
+        self.assertTrue(AgentWorker._might_need_local_tool("00878 最近表現"))
+
+    def test_google_calendar_ssrf_tzid_and_exdate(self):
+        for bad_url in (
+            "http://127.0.0.1:8080/cal.ics",
+            "http://localhost/cal.ics",
+            "https://192.168.1.1/cal.ics",
+            "http://169.254.169.254/latest/meta-data",
+            "file:///C:/Windows/win.ini",
+        ):
+            with self.assertRaises(ValueError, msg=f"未攔截危險網址：{bad_url}"):
+                GoogleCalendarSync.validate_ics_url(bad_url)
+
+        ics_sample = (
+            "BEGIN:VCALENDAR\r\n"
+            "VERSION:2.0\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART;TZID=America/New_York:20261220T090000\r\n"
+            "DTEND;TZID=America/New_York:20261220T100000\r\n"
+            "SUMMARY:紐約早會\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART;TZID=Asia/Taipei:20261206T150000\r\n"
+            "DTEND;TZID=Asia/Taipei:20261206T160000\r\n"
+            "RRULE:FREQ=WEEKLY;BYDAY=SU\r\n"
+            "EXDATE;TZID=Asia/Taipei:20261220T150000\r\n"
+            "SUMMARY:已取消的週日例會\r\n"
+            "END:VEVENT\r\n"
+            "BEGIN:VEVENT\r\n"
+            "DTSTART;TZID=Asia/Taipei:20261020T180000\r\n"
+            "DTEND;TZID=Asia/Taipei:20261020T190000\r\n"
+            "RRULE:FREQ=MONTHLY\r\n"
+            "SUMMARY:每月固定聚餐\r\n"
+            "END:VEVENT\r\n"
+            "END:VCALENDAR\r\n"
+        )
+        events = GoogleCalendarSync.parse_ics_events_for_date(
+            ics_sample, target_date=date(2026, 12, 20)
+        )
+        by_name = {e["name"]: e["start_time"] for e in events}
+        self.assertEqual(by_name.get("📆 紐約早會"), "22:00")
+        self.assertNotIn("📆 已取消的週日例會", by_name)
+        self.assertEqual(by_name.get("📆 每月固定聚餐"), "18:00")
 
 
 if __name__ == "__main__":

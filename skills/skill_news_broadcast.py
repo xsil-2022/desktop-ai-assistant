@@ -1,6 +1,7 @@
 from typing import Any, ClassVar
 
 from analytics.news_fetcher import NewsAnalyzer
+from analytics.schedule_optimizer import ScheduleOptimizer
 from core.base_skill import BaseSkill, RiskLevel, SkillResult
 
 
@@ -52,7 +53,7 @@ class DailyNewsBroadcastSkill(BaseSkill):
             category = "全部"
 
         query = str(params.get("query") or "").strip()
-        top_k = max(3, min(30, int(params.get("top_k") or 12)))
+        top_k = ScheduleOptimizer.safe_int(params.get("top_k"), default=12, min_val=3, max_val=30)
         ticker = bool(params.get("ticker", params.get("speak", True)))
         force_refresh = bool(params.get("force_refresh", False))
 

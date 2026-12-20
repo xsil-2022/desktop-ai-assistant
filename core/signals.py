@@ -11,6 +11,8 @@ class SignalBridge(QObject):
     user_requested_redo = pyqtSignal()  # ty: ignore[missing-argument]
     # A -> B：使用者在確認視窗按下「允許 (True)」或「拒絕 (False)」
     confirmation_responded = pyqtSignal(bool)  # ty: ignore[missing-argument]
+    # A -> B：使用者透過 GUI 分頁手動修改行程或自選股時同步寫入 Undo Stack (類別, store, 修改前快照, 修改後快照)
+    ui_mutation_recorded = pyqtSignal(str, object, object, object)  # ty: ignore[missing-argument]
 
     # B -> A：回傳對話訊息 (發送者名稱, 訊息內容)
     chat_reply = pyqtSignal(str, str)  # ty: ignore[missing-argument]

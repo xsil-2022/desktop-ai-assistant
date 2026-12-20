@@ -1,11 +1,14 @@
+import ipaddress
 import os
 import re
+import socket
 import urllib.request
 import uuid
-from datetime import UTC, date, datetime, timedelta, timezone
+import zoneinfo
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any
-from urllib.parse import quote, urlencode
+from typing import Any, ClassVar
+from urllib.parse import quote, urlencode, urlparse
 
 from analytics.schedule_optimizer import ScheduleOptimizer
 from analytics.user_store import UserPreferencesStore
@@ -19,11 +22,49 @@ GOOGLE_CALENDAR_IMPORT_URL = "https://calendar.google.com/calendar/u/0/r/setting
 
 _WEEKDAY_MAP = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
 
+# 常見 Windows / IANA 時區固定偏移備援表（當環境無 tzdata 或匯出檔帶 Windows 時區名稱時使用）
+_FALLBACK_TZ_HOURS: dict[str, float] = {
+    "UTC": 0,
+    "ETC/UTC": 0,
+    "GMT": 0,
+    "ASIA/TAIPEI": 8,
+    "TAIPEI STANDARD TIME": 8,
+    "CHINA STANDARD TIME": 8,
+    "ASIA/SHANGHAI": 8,
+    "ASIA/HONG_KONG": 8,
+    "ASIA/SINGAPORE": 8,
+    "ASIA/TOKYO": 9,
+    "TOKYO STANDARD TIME": 9,
+    "ASIA/SEOUL": 9,
+    "KOREA STANDARD TIME": 9,
+    "EUROPE/LONDON": 0,
+    "EUROPE/BERLIN": 1,
+    "EUROPE/PARIS": 1,
+    "AMERICA/NEW_YORK": -5,
+    "EASTERN STANDARD TIME": -5,
+    "AMERICA/CHICAGO": -6,
+    "CENTRAL STANDARD TIME": -6,
+    "AMERICA/DENVER": -7,
+    "MOUNTAIN STANDARD TIME": -7,
+    "AMERICA/LOS_ANGELES": -8,
+    "PACIFIC STANDARD TIME": -8,
+    "AUSTRALIA/SYDNEY": 10,
+}
+
+
+class _SafeExternalRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """防止惡意網址透過 HTTP 301/302 轉址繞過 SSRF 檢查連往 127.0.0.1 或內網"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        GoogleCalendarSync.validate_ics_url(newurl, resolve_dns=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 
 class GoogleCalendarSync:
     """Google 日曆整合引擎：支援一鍵網頁新增、整天 .ics 匯出，以及 iCal 私密網址即時同步今日行程"""
 
     DEFAULT_EXPORT_PATH = Path(__file__).resolve().parent.parent / "logs" / "today_schedule.ics"
+    MAX_ICS_BYTES: ClassVar[int] = 5 * 1024 * 1024  # 5 MB 回應上限，防止異常大檔耗盡記憶體
 
     @staticmethod
     def normalize_ics_url(raw_url: str) -> str:
@@ -33,6 +74,51 @@ class GoogleCalendarSync:
             return ""
         if url.lower().startswith("webcal://"):
             url = "https://" + url[len("webcal://") :]
+        return url
+
+    @staticmethod
+    def _check_ip_is_public(ip_str: str):
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"基於安全考量，禁止連線至本機或內網位址（{ip_str}）")
+
+    @classmethod
+    def validate_ics_url(cls, raw_url: str, resolve_dns: bool = False) -> str:
+        """檢查 iCal 網址協定與目標主機，封鎖 localhost 與私有內網位址（防範 SSRF）"""
+        url = cls.normalize_ics_url(raw_url)
+        if not url:
+            raise ValueError("尚未設定 Google 日曆 iCal 網址")
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError("Google 日曆 iCal 網址必須以 https:// 或 webcal:// 開頭")
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            raise ValueError("Google 日曆 iCal 網址缺少有效的主機名稱")
+        if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+            raise ValueError("基於安全考量，禁止連線至本機或內部網域名稱")
+
+        # 若直接輸入 IP 位址，立即檢查是否為本機或私網
+        try:
+            cls._check_ip_is_public(host)
+        except ValueError as exc:
+            if "禁止連線" in str(exc):
+                raise
+            # 非 IP 字串（一般網域名稱），若需實際連線則進一步檢查 DNS 解析結果
+            if resolve_dns:
+                port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+                try:
+                    infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+                except socket.gaierror as dns_exc:
+                    raise ConnectionError(f"無法解析日曆伺服器網域（{host}）") from dns_exc
+                for info in infos:
+                    cls._check_ip_is_public(str(info[4][0]))
         return url
 
     @staticmethod
@@ -153,8 +239,29 @@ class GoogleCalendarSync:
         )
 
     @staticmethod
-    def _parse_ics_dt(raw_val: str) -> tuple[datetime | None, bool]:
-        """解析 iCal 時間值，回傳 (台北時間 datetime, 是否全天事件)"""
+    def _resolve_tzinfo(tzid: str | None) -> tzinfo:
+        cleaned = (tzid or "").strip().strip('"')
+        if not cleaned:
+            return TAIPEI_TZ
+        try:
+            return zoneinfo.ZoneInfo(cleaned)
+        except Exception:
+            offset_hr = _FALLBACK_TZ_HOURS.get(cleaned.upper())
+            if offset_hr is not None:
+                return timezone(timedelta(hours=offset_hr))
+            return TAIPEI_TZ
+
+    @staticmethod
+    def _extract_param(key_part: str, param_name: str) -> str:
+        target = param_name.upper() + "="
+        for seg in key_part.split(";")[1:]:
+            if seg.strip().upper().startswith(target):
+                return seg.strip().split("=", 1)[1].strip().strip('"')
+        return ""
+
+    @classmethod
+    def _parse_ics_dt(cls, raw_val: str, tzid: str | None = None) -> tuple[datetime | None, bool]:
+        """解析 iCal 時間值並依 TZID 正確換算為台北時間，回傳 (台北時間 datetime, 是否全天事件)"""
         val = raw_val.strip()
         # 全天事件 YYYYMMDD
         if re.fullmatch(r"\d{8}", val):
@@ -173,9 +280,10 @@ class GoogleCalendarSync:
                 tzinfo=UTC,
             )
             return dt_utc.astimezone(TAIPEI_TZ), False
-        # 本地／指定時區時間 YYYYMMDDTHHMMSS
+        # 指定 TZID 或本地時間 YYYYMMDDTHHMMSS
         m_loc = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", val)
         if m_loc:
+            src_tz = cls._resolve_tzinfo(tzid)
             dt_loc = datetime(
                 int(m_loc.group(1)),
                 int(m_loc.group(2)),
@@ -183,14 +291,14 @@ class GoogleCalendarSync:
                 int(m_loc.group(4)),
                 int(m_loc.group(5)),
                 int(m_loc.group(6)),
-                tzinfo=TAIPEI_TZ,
+                tzinfo=src_tz,
             )
-            return dt_loc, False
+            return dt_loc.astimezone(TAIPEI_TZ), False
         return None, False
 
     @classmethod
     def _rrule_matches_date(cls, start_dt: datetime, rrule: str, target_day: date) -> bool:
-        """支援常見的 Google 日曆重複規則（每日／每週重複、UNTIL、COUNT、BYDAY）"""
+        """支援常見的 Google 日曆重複規則（每日／每週／每月／每年重複、UNTIL、COUNT、BYDAY）"""
         start_day = start_dt.date()
         if target_day < start_day:
             return False
@@ -235,6 +343,24 @@ class GoogleCalendarSync:
                 return False
             return count_limit is None or (weeks_diff // interval) < count_limit
 
+        if freq == "MONTHLY":
+            months_diff = (target_day.year - start_day.year) * 12 + (
+                target_day.month - start_day.month
+            )
+            if months_diff < 0 or months_diff % interval != 0 or target_day.day != start_day.day:
+                return False
+            return count_limit is None or (months_diff // interval) < count_limit
+
+        if freq == "YEARLY":
+            years_diff = target_day.year - start_day.year
+            if (
+                years_diff < 0
+                or years_diff % interval != 0
+                or (target_day.month, target_day.day) != (start_day.month, start_day.day)
+            ):
+                return False
+            return count_limit is None or (years_diff // interval) < count_limit
+
         return False
 
     @classmethod
@@ -243,65 +369,114 @@ class GoogleCalendarSync:
         ics_text: str,
         target_date: date | None = None,
     ) -> list[dict[str, Any]]:
-        """從 iCal 文字解析出指定日期的所有 Google 日曆行程，轉為系統任務格式"""
+        """從 iCal 文字解析出指定日期的所有 Google 日曆行程（含 TZID 換算、EXDATE 取消過濾與 RECURRENCE-ID 改期覆蓋）"""
         day = target_date or datetime.now(TAIPEI_TZ).date()
         lines = cls._unfold_ics_lines(ics_text)
 
-        events: list[dict[str, Any]] = []
+        raw_vevents: list[dict[str, Any]] = []
         in_event = False
-        cur: dict[str, str] = {}
+        cur: dict[str, Any] = {}
 
         for line in lines:
             upper = line.strip().upper()
             if upper == "BEGIN:VEVENT":
                 in_event = True
-                cur = {}
+                cur = {"EXDATES": []}
                 continue
             if upper == "END:VEVENT" and in_event:
                 in_event = False
-                if cur.get("STATUS", "").upper() == "CANCELLED":
-                    continue
-                summary = cls._ics_unescape(cur.get("SUMMARY", ""))
-                if not summary:
-                    continue
-                start_dt, is_all_day = cls._parse_ics_dt(cur.get("DTSTART", ""))
-                if start_dt is None:
-                    continue
-
-                matches = start_dt.date() == day
-                if not matches and cur.get("RRULE"):
-                    matches = cls._rrule_matches_date(start_dt, cur["RRULE"], day)
-                if not matches:
-                    continue
-
-                end_dt, _ = cls._parse_ics_dt(cur.get("DTEND", ""))
-                if is_all_day:
-                    start_str = "09:00"
-                    dur_min = 60
-                else:
-                    start_str = f"{start_dt.hour:02d}:{start_dt.minute:02d}"
-                    if end_dt is not None and end_dt > start_dt:
-                        dur_min = max(15, min(720, int((end_dt - start_dt).total_seconds() // 60)))
-                    else:
-                        dur_min = 60
-
-                display_name = summary if summary.startswith("📆") else f"📆 {summary}"
-                events.append(
-                    {
-                        "name": display_name,
-                        "duration_min": dur_min,
-                        "priority": 1,
-                        "start_time": start_str,
-                        "source": "google_calendar",
-                    }
-                )
+                raw_vevents.append(cur)
                 continue
-
             if in_event and ":" in line:
                 key_part, val_part = line.split(":", 1)
                 base_key = key_part.split(";", 1)[0].strip().upper()
-                if base_key in ("SUMMARY", "DTSTART", "DTEND", "RRULE", "STATUS"):
-                    cur[base_key] = val_part.strip()
+                tzid = cls._extract_param(key_part, "TZID")
+                val_clean = val_part.strip()
+                if base_key == "EXDATE":
+                    cur["EXDATES"].append((val_clean, tzid))
+                elif base_key in ("DTSTART", "DTEND", "RECURRENCE-ID"):
+                    cur[base_key] = (val_clean, tzid)
+                elif base_key in ("SUMMARY", "RRULE", "STATUS", "UID"):
+                    cur[base_key] = val_clean
+
+        # 先收集所有單次改期覆蓋（UID + RECURRENCE-ID 原日期），避免原母體重複規則在同一天重複出現
+        overridden_uid_dates: set[tuple[str, date]] = set()
+        for ev in raw_vevents:
+            uid = str(ev.get("UID") or "")
+            rec_pair = ev.get("RECURRENCE-ID")
+            if uid and isinstance(rec_pair, tuple):
+                rec_dt, _ = cls._parse_ics_dt(rec_pair[0], rec_pair[1])
+                if rec_dt is not None:
+                    overridden_uid_dates.add((uid, rec_dt.date()))
+
+        events: list[dict[str, Any]] = []
+        for cur in raw_vevents:
+            if str(cur.get("STATUS") or "").upper() == "CANCELLED":
+                continue
+            summary = cls._ics_unescape(str(cur.get("SUMMARY") or ""))
+            if not summary:
+                continue
+            dtstart_pair = cur.get("DTSTART")
+            if not isinstance(dtstart_pair, tuple):
+                continue
+            start_dt, is_all_day = cls._parse_ics_dt(dtstart_pair[0], dtstart_pair[1])
+            if start_dt is None:
+                continue
+
+            dtend_pair = cur.get("DTEND")
+            end_dt = (
+                cls._parse_ics_dt(dtend_pair[0], dtend_pair[1])[0]
+                if isinstance(dtend_pair, tuple)
+                else None
+            )
+
+            exdates: set[date] = set()
+            for ex_raw, ex_tz in cur.get("EXDATES", []):
+                for tok in ex_raw.split(","):
+                    ex_dt, _ = cls._parse_ics_dt(tok, ex_tz)
+                    if ex_dt is not None:
+                        exdates.add(ex_dt.date())
+
+            uid = str(cur.get("UID") or "")
+            is_override_instance = "RECURRENCE-ID" in cur
+            rrule_str = str(cur.get("RRULE") or "")
+
+            if is_all_day and end_dt is not None and end_dt.date() > start_dt.date():
+                matches = start_dt.date() <= day < end_dt.date()
+            else:
+                matches = start_dt.date() == day
+
+            if not matches and rrule_str:
+                matches = cls._rrule_matches_date(start_dt, rrule_str, day)
+
+            if matches and not is_override_instance:
+                if day in exdates:
+                    continue
+                if rrule_str and uid and (uid, day) in overridden_uid_dates:
+                    continue
+            if not matches:
+                continue
+
+            if is_all_day:
+                start_str = "09:00"
+                dur_min = 60
+            else:
+                start_str = f"{start_dt.hour:02d}:{start_dt.minute:02d}"
+                if end_dt is not None and end_dt > start_dt:
+                    dur_min = max(15, min(720, int((end_dt - start_dt).total_seconds() // 60)))
+                else:
+                    dur_min = 60
+
+            display_name = summary if summary.startswith("📆") else f"📆 {summary}"
+            events.append(
+                {
+                    "name": display_name,
+                    "duration_min": dur_min,
+                    "priority": 1,
+                    "start_time": start_str,
+                    "source": "google_calendar",
+                }
+            )
 
         events.sort(key=lambda e: str(e.get("start_time", "99:99")))
         return events
@@ -313,19 +488,17 @@ class GoogleCalendarSync:
         target_date: date | None = None,
         timeout: float = 8.0,
     ) -> list[dict[str, Any]]:
-        """透過 Google 日曆 iCal 私密網址抓取今日行程"""
-        url = cls.normalize_ics_url(ics_url)
-        if not url:
-            raise ValueError("尚未設定 Google 日曆 iCal 網址")
-        if not url.lower().startswith(("http://", "https://")):
-            raise ValueError("Google 日曆 iCal 網址必須以 https:// 或 webcal:// 開頭")
-
+        """透過 Google 日曆 iCal 私密網址抓取今日行程（含 SSRF 內網阻擋與 5 MB 回應大小上限）"""
+        url = cls.validate_ics_url(ics_url, resolve_dns=True)
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "Desktop-AI-Assistant/1.0 (GoogleCalendarSync)"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_bytes = resp.read()
+        opener = urllib.request.build_opener(_SafeExternalRedirectHandler)
+        with opener.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(cls.MAX_ICS_BYTES + 1)
+        if len(raw_bytes) > cls.MAX_ICS_BYTES:
+            raise ValueError("iCal 回應檔案超過 5 MB 安全上限，已中止讀取")
         ics_text = raw_bytes.decode("utf-8-sig", errors="replace")
         return cls.parse_ics_events_for_date(ics_text, target_date=target_date)
 

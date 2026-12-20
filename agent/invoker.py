@@ -28,17 +28,29 @@ class CommandInvoker:
         """透過注入的工廠建立技能實例，維持核心層與具體外掛實作解耦"""
         return self._skill_factory(skill_cls)
 
-    def execute_command(self, skill_cls: type[BaseSkill], params: dict[str, Any]) -> SkillResult:
+    def execute_instance(self, skill_instance: BaseSkill, params: dict[str, Any]) -> SkillResult:
+        """執行指定的技能實例（供高風險工具沿用已通過 preview() 核准之同一個實例，消除 TOCTOU）"""
         with self._lock:
-            # 每次執行獨立實例化，保留該次操作的專屬復原快照
-            skill_instance = self.create_skill(skill_cls)
             safe_params = dict(params) if isinstance(params, dict) else {}
             result = skill_instance.execute(safe_params)
-            # 僅將支援 undo() 的操作推入雙堆疊，避免像 open_app 等不可復原工具卡住復原堆疊
             if result.success and skill_instance.is_undoable:
                 self._undo_stack.append((skill_instance, safe_params))
                 self._redo_stack.clear()
             return result
+
+    def push_executed(self, skill_instance: BaseSkill, params: dict[str, Any] | None = None):
+        """將外部（如 GUI 分頁按鈕）已完成的可復原操作同步納入雙堆疊，避免聊天室 Undo 覆蓋 UI 修改"""
+        with self._lock:
+            if skill_instance.is_undoable:
+                safe_params = dict(params) if isinstance(params, dict) else {}
+                self._undo_stack.append((skill_instance, safe_params))
+                self._redo_stack.clear()
+
+    def execute_command(self, skill_cls: type[BaseSkill], params: dict[str, Any]) -> SkillResult:
+        with self._lock:
+            # 每次執行獨立實例化，保留該次操作的專屬復原快照
+            skill_instance = self.create_skill(skill_cls)
+            return self.execute_instance(skill_instance, params)
 
     def undo_last(self) -> SkillResult:
         with self._lock:

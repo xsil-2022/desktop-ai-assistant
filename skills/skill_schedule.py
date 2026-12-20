@@ -42,25 +42,27 @@ class DailyScheduleSkill(BaseSkill):
 
     @staticmethod
     def _parse_task_entry(raw: Any, idx: int) -> dict[str, Any] | None:
+        default_prio = 1 if idx == 0 else 2
         if isinstance(raw, dict):
             name = str(raw.get("name") or raw.get("task") or "").strip()
             if not name:
                 return None
-            dur = max(15, int(raw.get("duration_min") or 60))
-            prio = int(raw.get("priority") or (1 if idx == 0 else 2))
-            prio = prio if prio in (1, 2, 3) else 2
+            dur = ScheduleOptimizer.parse_duration_min(raw.get("duration_min"), default=60)
+            prio = ScheduleOptimizer.parse_priority(raw.get("priority"), default=default_prio)
             entry: dict[str, Any] = {"name": name, "duration_min": dur, "priority": prio}
             start_time = ScheduleOptimizer.normalize_time_str(
                 raw.get("start_time") or raw.get("time")
             )
+            if not start_time:
+                start_time = ScheduleOptimizer.extract_inline_time_str(name)
             if start_time:
                 entry["start_time"] = start_time
             return entry
         name = str(raw or "").strip()
         if not name:
             return None
-        entry = {"name": name, "duration_min": 60, "priority": 1 if idx == 0 else 2}
-        inline_time = ScheduleOptimizer.normalize_time_str(name)
+        entry = {"name": name, "duration_min": 60, "priority": default_prio}
+        inline_time = ScheduleOptimizer.extract_inline_time_str(name)
         if inline_time:
             entry["start_time"] = inline_time
         return entry

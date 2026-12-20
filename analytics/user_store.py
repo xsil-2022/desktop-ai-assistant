@@ -1,4 +1,7 @@
+import contextlib
 import json
+import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -35,15 +38,30 @@ class UserPreferencesStore:
                 return {}
 
     def _write(self, data: dict[str, Any]):
+        """採用同目錄暫存檔 + os.replace() 原子寫入，避免寫入中途斷電或閃退造成 JSON 截斷毀損"""
         with self._lock:
+            tmp_path: Path | None = None
             try:
                 self.store_path.parent.mkdir(parents=True, exist_ok=True)
-                self.store_path.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                tmp_path = self.store_path.with_name(
+                    f".{self.store_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
                 )
+                payload = json.dumps(data, ensure_ascii=False, indent=2)
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, self.store_path)
             except OSError:
-                pass
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _coerce_int(raw: Any, default: int, min_val: int = 1) -> int:
+        if isinstance(raw, bool) or raw is None:
+            return max(min_val, default)
+        if isinstance(raw, (int, float)):
+            return max(min_val, int(raw))
+        m = re.search(r"-?\d+(?:\.\d+)?", str(raw))
+        return max(min_val, int(float(m.group(0)))) if m else max(min_val, default)
 
     # ---------------- 自選股清單 ----------------
     def get_watchlist(self) -> list[tuple[str, str]]:
@@ -114,10 +132,11 @@ class UserPreferencesStore:
         start_time: str = "",
     ) -> list[dict[str, Any]]:
         tasks = self.get_custom_tasks()
+        prio = self._coerce_int(priority, default=2, min_val=1)
         entry: dict[str, Any] = {
             "name": name.strip(),
-            "duration_min": max(15, int(duration_min)),
-            "priority": priority if priority in (1, 2, 3) else 2,
+            "duration_min": self._coerce_int(duration_min, default=60, min_val=15),
+            "priority": prio if prio in (1, 2, 3) else 2,
         }
         if start_time.strip():
             entry["start_time"] = start_time.strip()
@@ -131,33 +150,68 @@ class UserPreferencesStore:
         start_time: str = "",
         duration_min: int | None = None,
         priority: int | None = None,
+        match_start_time: str | None = None,
     ) -> tuple[bool, list[dict[str, Any]]]:
-        """更新指定自訂行程的開始時間（空字串代表改回自動排程）、時長或優先度"""
+        """更新指定自訂行程的開始時間（優先以名稱＋原時段精準定位，避免同名行程改錯筆）"""
         key = name.strip()
+        match_st = (match_start_time or "").strip()
         tasks = self.get_custom_tasks()
-        updated = False
-        for item in tasks:
-            if str(item.get("name", "")).strip() == key:
-                if start_time.strip():
-                    item["start_time"] = start_time.strip()
-                else:
-                    item.pop("start_time", None)
-                if duration_min is not None:
-                    item["duration_min"] = max(15, int(duration_min))
-                if priority is not None and priority in (1, 2, 3):
-                    item["priority"] = priority
-                updated = True
-                break
-        if updated:
-            self.save_custom_tasks(tasks)
-        return updated, tasks
-
-    def remove_custom_task(self, name: str) -> tuple[bool, list[dict[str, Any]]]:
-        key = name.strip()
-        tasks = self.get_custom_tasks()
-        new_tasks = [t for t in tasks if str(t.get("name", "")).strip() != key]
-        if len(new_tasks) == len(tasks):
+        target_item: dict[str, Any] | None = None
+        if match_st:
+            for item in tasks:
+                if (
+                    str(item.get("name", "")).strip() == key
+                    and str(item.get("start_time", "")).strip() == match_st
+                ):
+                    target_item = item
+                    break
+        if target_item is None:
+            for item in tasks:
+                if str(item.get("name", "")).strip() == key:
+                    target_item = item
+                    break
+        if target_item is None:
             return False, tasks
+
+        if start_time.strip():
+            target_item["start_time"] = start_time.strip()
+        else:
+            target_item.pop("start_time", None)
+        if duration_min is not None:
+            target_item["duration_min"] = self._coerce_int(duration_min, default=60, min_val=15)
+        if priority is not None:
+            prio = self._coerce_int(priority, default=2, min_val=1)
+            if prio in (1, 2, 3):
+                target_item["priority"] = prio
+        self.save_custom_tasks(tasks)
+        return True, tasks
+
+    def remove_custom_task(
+        self,
+        name: str,
+        start_time: str | None = None,
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """移除單筆自訂行程（優先比對名稱＋開始時段，且每次最多只刪一筆，避免同名早晚行程被一次全刪）"""
+        key = name.strip()
+        match_st = (start_time or "").strip()
+        tasks = self.get_custom_tasks()
+        remove_idx: int | None = None
+        if match_st:
+            for idx, t in enumerate(tasks):
+                if (
+                    str(t.get("name", "")).strip() == key
+                    and str(t.get("start_time", "")).strip() == match_st
+                ):
+                    remove_idx = idx
+                    break
+        if remove_idx is None:
+            for idx, t in enumerate(tasks):
+                if str(t.get("name", "")).strip() == key:
+                    remove_idx = idx
+                    break
+        if remove_idx is None:
+            return False, tasks
+        new_tasks = tasks[:remove_idx] + tasks[remove_idx + 1 :]
         self.save_custom_tasks(new_tasks)
         return True, new_tasks
 

@@ -1,6 +1,7 @@
 import html
 import re
 import webbrowser
+from collections import deque
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -41,6 +42,8 @@ from ui.pet_fsm import PetState
 
 
 class MainWindow(QMainWindow):
+    MAX_CHAT_BUBBLES = 160
+
     def __init__(
         self,
         signals: SignalBridge,
@@ -59,6 +62,7 @@ class MainWindow(QMainWindow):
         self._scroll_anim: QPropertyAnimation | None = None
         self._fade_anim: QPropertyAnimation | None = None
         self._bubble_anims: list[QPropertyAnimation] = []
+        self._chat_bubble_widgets: deque[QWidget] = deque()
         self._thinking_row_widget: QWidget | None = None
         self._thinking_label: QLabel | None = None
         self._thinking_dots = 0
@@ -465,7 +469,7 @@ class MainWindow(QMainWindow):
 
         # 獨立的每日行程頂部狀態卡
         self.schedule_summary = QLabel(
-            "📅 依 Min-Heap 優先佇列自動為你安排張弛有度的今日生活行程（自動保留午休與 10 分鐘轉場緩衝）"
+            "📅 目前顯示預設作息範本（新增待辦將建立你的專屬行程表；雙擊任一列改時間則可保留範本微調，隨時可按「↩️ 復原」）"
         )
         self.schedule_summary.setObjectName("BriefingBanner")
         self.schedule_summary.setWordWrap(True)
@@ -734,6 +738,7 @@ class MainWindow(QMainWindow):
         if not raw:
             return
         self.stock_input.clear()
+        before_wl = self.store.get_watchlist()
         added_names = []
         for piece in re.split(r"[、,，\s]+", raw):
             piece = piece.strip()
@@ -744,6 +749,9 @@ class MainWindow(QMainWindow):
             if ok:
                 added_names.append(default_name or ticker)
         if added_names:
+            self.signals.ui_mutation_recorded.emit(
+                "watchlist", self.store, before_wl, self.store.get_watchlist()
+            )
             self.briefing_summary.setText(
                 f"✅ 已新增自選股：{'、'.join(added_names)}，正在更新最新行情..."
             )
@@ -764,13 +772,18 @@ class MainWindow(QMainWindow):
         cell_text = name_item.text()
         match = re.search(r"\(([^)]+)\)", cell_text)
         target = match.group(1) if match else cell_text
+        before_wl = self.store.get_watchlist()
         removed, wl = self.store.remove_stock(target)
         if removed:
+            self.signals.ui_mutation_recorded.emit("watchlist", self.store, before_wl, wl)
             self.stock_table.removeRow(row)
             self.briefing_summary.setText(f"🗑️ 已移除 {cell_text}（目前追蹤 {len(wl)} 檔自選股）")
 
     def _on_reset_watchlist_clicked(self):
+        before_wl = self.store.get_watchlist()
         wl = self.store.reset_watchlist()
+        if wl != before_wl:
+            self.signals.ui_mutation_recorded.emit("watchlist", self.store, before_wl, wl)
         self.briefing_summary.setText(f"↺ 已恢復預設 {len(wl)} 檔自選股清單，正在更新行情...")
         self._trigger_manual_briefing()
 
@@ -793,6 +806,13 @@ class MainWindow(QMainWindow):
             return "", False
         return norm, True
 
+    def _extract_row_start_hhmm(self, row: int) -> str:
+        time_item = self.schedule_table.item(row, 0)
+        if time_item is None:
+            return ""
+        m = re.match(r"(\d{2}:\d{2})", time_item.text().strip())
+        return m.group(1) if m else ""
+
     def _on_add_task_clicked(self):
         name = self.task_input.text().strip()
         if not name:
@@ -803,13 +823,16 @@ class MainWindow(QMainWindow):
         self.task_input.clear()
         priority = int(self.task_priority_box.currentData() or 2)
         duration = int(self.task_duration_box.currentData() or 60)
-        self.store.add_custom_task(
+        before_tasks = self.store.get_custom_tasks()
+        after_tasks = self.store.add_custom_task(
             name=name, duration_min=duration, priority=priority, start_time=start_time
         )
+        self.signals.ui_mutation_recorded.emit("schedule", self.store, before_tasks, after_tasks)
         self._refresh_schedule_table_from_store()
         time_note = f"固定 {start_time} 開始" if start_time else "自動排程"
+        switch_hint = "（已由預設範本切換為你的專屬行程表）" if not before_tasks else ""
         self.schedule_summary.setText(
-            f"📅 已加入「{name}」（{time_note}／{duration} 分鐘）並重新排好行程！"
+            f"📅 已加入「{name}」（{time_note}／{duration} 分鐘）並重新排好行程！{switch_hint}"
         )
 
     def _on_update_task_time_clicked(self):
@@ -830,15 +853,17 @@ class MainWindow(QMainWindow):
             )
             return
 
+        row_start = self._extract_row_start_hhmm(row)
         start_time, ok = self._resolve_selected_start_time()
         if not ok:
             return
         priority = int(self.task_priority_box.currentData() or 2)
         duration = int(self.task_duration_box.currentData() or 60)
+        before_tasks = self.store.get_custom_tasks()
 
         # 若使用者目前是預設行程狀態，先把預設行程連同目前顯示的開始時間一起鎖定存檔，
         # 避免只改其中一項時間卻讓其餘行程跟著跑位！
-        if not self.store.get_custom_tasks():
+        if not before_tasks:
             optimizer = ScheduleOptimizer()
             default_items = optimizer.get_default_tasks()
             rendered_rows = optimizer.optimize_daily_schedule(default_items)
@@ -858,10 +883,17 @@ class MainWindow(QMainWindow):
             ]
             self.store.save_custom_tasks(defaults)
 
-        updated, _ = self.store.update_custom_task_time(
-            raw_name, start_time=start_time, duration_min=duration, priority=priority
+        updated, after_tasks = self.store.update_custom_task_time(
+            raw_name,
+            start_time=start_time,
+            duration_min=duration,
+            priority=priority,
+            match_start_time=row_start,
         )
         if updated:
+            self.signals.ui_mutation_recorded.emit(
+                "schedule", self.store, before_tasks, after_tasks
+            )
             self._refresh_schedule_table_from_store()
             time_note = f"固定 {start_time}" if start_time else "自動排程"
             self.schedule_summary.setText(
@@ -894,8 +926,11 @@ class MainWindow(QMainWindow):
         if task_item is None:
             return
         raw_name = re.sub(r"\s*\(\d+分\)$", "", task_item.text()).strip()
-        removed, remaining = self.store.remove_custom_task(raw_name)
+        row_start = self._extract_row_start_hhmm(row)
+        before_tasks = self.store.get_custom_tasks()
+        removed, remaining = self.store.remove_custom_task(raw_name, start_time=row_start)
         if removed:
+            self.signals.ui_mutation_recorded.emit("schedule", self.store, before_tasks, remaining)
             self._refresh_schedule_table_from_store()
             if remaining:
                 self.schedule_summary.setText(f"🗑️ 已移除「{raw_name}」並重新排程！")
@@ -907,7 +942,10 @@ class MainWindow(QMainWindow):
             )
 
     def _on_reset_tasks_clicked(self):
+        before_tasks = self.store.get_custom_tasks()
         self.store.clear_custom_tasks()
+        if before_tasks:
+            self.signals.ui_mutation_recorded.emit("schedule", self.store, before_tasks, [])
         self._refresh_schedule_table_from_store()
         self.schedule_summary.setText("↺ 已恢復預設的輕鬆生活日常行程表！")
 
@@ -927,7 +965,11 @@ class MainWindow(QMainWindow):
         m = re.match(r"(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})", time_item.text().strip())
         if m:
             sh, sm, eh, em = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-            dur = max(15, (eh * 60 + em) - (sh * 60 + sm))
+            start_m = sh * 60 + sm
+            end_m = eh * 60 + em
+            if end_m <= start_m:
+                end_m += 24 * 60
+            dur = max(15, end_m - start_m)
             start_time = f"{sh:02d}:{sm:02d}"
         else:
             start_time = "09:00"
@@ -1254,7 +1296,10 @@ class MainWindow(QMainWindow):
         safe_sender = html.escape(sender)
         safe_message = self._format_bubble_html(message)
 
-        row = QHBoxLayout()
+        row_widget = QWidget()
+        row_widget.setObjectName("TabPage")
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
         bubble = QLabel(
             f"<b style='color:{'#A6E3A1' if is_user else '#89B4FA'};'>{safe_sender}</b> "
             f"<span style='color:#6C7086;font-size:11px;'>{time_str}</span><br>{safe_message}"
@@ -1280,8 +1325,16 @@ class MainWindow(QMainWindow):
             row.addWidget(bubble)
             row.addStretch()
 
-        # 插入在底部 stretch 之前
-        self.chat_layout.insertLayout(self.chat_layout.count() - 1, row)
+        # 插入在底部 stretch（或思考氣泡）之前，並限制最大氣泡數避免長時間常駐累積記憶體
+        insert_idx = max(0, self.chat_layout.count() - 1)
+        if self._thinking_row_widget is not None:
+            insert_idx = max(0, insert_idx - 1)
+        self.chat_layout.insertWidget(insert_idx, row_widget)
+        self._chat_bubble_widgets.append(row_widget)
+        while len(self._chat_bubble_widgets) > self.MAX_CHAT_BUBBLES:
+            oldest = self._chat_bubble_widgets.popleft()
+            self.chat_layout.removeWidget(oldest)
+            oldest.deleteLater()
 
         if animate and self.isVisible():
             effect = QGraphicsOpacityEffect(bubble)

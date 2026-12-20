@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QThread
+from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from agent.dag_planner import DAGPlanner
 from agent.invoker import CommandInvoker
@@ -17,8 +17,9 @@ from agent.memory import MemoryManager
 from agent.offline_planner import OfflinePlanner
 from agent.registry import SkillRegistry
 from analytics.schedule_optimizer import ScheduleOptimizer
+from analytics.stock_analyzer import StockAnalyzer
 from analytics.user_store import UserPreferencesStore
-from core.base_skill import BaseSkill, RiskLevel
+from core.base_skill import BaseSkill, RiskLevel, SkillResult
 from core.signals import SignalBridge
 
 logger = logging.getLogger(__name__)
@@ -76,23 +77,45 @@ def _reset_cached_client(api_key: str, use_vertex: bool):
         _CLIENT_CACHE.pop((api_key, use_vertex), None)
 
 
+_ALLOWED_DOTENV_KEYS = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "GEMINI_OFFLINE_ONLY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CALENDAR_ICS_URL",
+    }
+)
+_DOTENV_LOADED_KEYS: set[str] = set()
+_DOTENV_LAST_MTIME_NS: int = -1
+
+
 def _load_dotenv_if_present():
-    """若專案根目錄存在 .env 檔，免額外套件自動載入環境變數（支援 UTF-8 BOM 與即時熱重載）"""
+    """安全載入專案根目錄 .env（僅允許白名單鍵名、依 mtime 快取，且不覆寫外部已明確傳入的環境變數）"""
+    global _DOTENV_LAST_MTIME_NS
     if os.getenv("GEMINI_OFFLINE_ONLY", "").strip() == "1":
         return
     env_path = Path(__file__).resolve().parent.parent / ".env"
-    if not env_path.is_file():
-        return
     try:
-        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key and val:
-                os.environ[key] = val
+        if not env_path.is_file():
+            return
+        mtime_ns = env_path.stat().st_mtime_ns
+        with _GENAI_LOCK:
+            if mtime_ns == _DOTENV_LAST_MTIME_NS:
+                return
+            for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if not key or not val or key not in _ALLOWED_DOTENV_KEYS:
+                    continue
+                if key not in os.environ or key in _DOTENV_LOADED_KEYS:
+                    os.environ[key] = val
+                    _DOTENV_LOADED_KEYS.add(key)
+            _DOTENV_LAST_MTIME_NS = mtime_ns
     except OSError:
         pass
 
@@ -348,26 +371,26 @@ class AgentWorker(QThread):
         "造型",
         "型態",
         "小貓",
-        "貓",
-        "兔",
+        "貓咪",
+        "兔兔",
+        "兔子",
         "小雞",
-        "雞",
         "幽靈",
-        "助理",
         "小助理",
-        "秘書",
         "小姐姐",
         "美少女",
-        "摸",
-        "餵",
-        "點心",
+        "摸摸",
+        "摸頭",
+        "餵食",
+        "餵你",
+        "吃點心",
         "吃東西",
         "跳舞",
         "玩耍",
         "賣萌",
         "巡邏",
-        "散步",
-        "睡覺",
+        "去睡",
+        "睡吧",
         "休眠",
         "醒醒",
         "起床",
@@ -494,7 +517,8 @@ class AgentWorker(QThread):
         lower = prompt.lower()
         if any(k in lower for k in cls.TOOL_OR_PET_HINTS):
             return True
-        return bool(re.search(r"\b\d{4,5}(?:\.tw)?\b", lower))
+        # 僅在明確輸入台股 .tw 後綴或 00xx/00xxx ETF 代號時才視為股票查詢，避免年份 2026 或一般數字誤觸
+        return bool(re.search(r"\b(?:\d{4,5}\.tw|00\d{2,3})\b", lower))
 
     def run(self):
         self.signals.pet_state_changed.emit("thinking")
@@ -588,9 +612,10 @@ class AgentWorker(QThread):
                     execution_logs.append(f"⚠️ 暫時找不到「{tool_name}」這個工具。")
                     continue
 
-                # 4. 高風險安全閥檢查（先進行 Dry-Run 預演，讓使用者看清搬移明細再決定）
+                # 4. 建立單一技能實例並進行高風險安全閥檢查（preview 與後續 execute 共用同一實例以消除 TOCTOU）
+                skill_instance = self.invoker.create_skill(skill_cls)
                 if skill_cls.risk_level == RiskLevel.HIGH:
-                    preview_res = self.invoker.create_skill(skill_cls).preview(args)
+                    preview_res = skill_instance.preview(args)
                     if preview_res is not None and not preview_res.success:
                         failed_task_ids.add(task_id)
                         had_user_cancel_or_preview_stop = True
@@ -621,9 +646,9 @@ class AgentWorker(QThread):
                         execution_logs.append("👌 沒問題，已經取消這次操作，沒有動到任何檔案喔！")
                         continue
 
-                # 5. 透過 CommandInvoker 執行並（若可復原）推入 Undo Stack
+                # 5. 透過 CommandInvoker 執行同一技能實例並（若可復原）推入 Undo Stack
                 self.signals.pet_state_changed.emit("thinking")
-                res = self.invoker.execute_command(skill_cls, args)
+                res = self.invoker.execute_instance(skill_instance, args)
                 icon = "✅" if res.success else "⚠️"
                 execution_logs.append(f"{icon} {res.message}")
                 if not res.success:
@@ -1146,6 +1171,78 @@ class AgentWorker(QThread):
         return self._offline_planner.plan(prompt)
 
 
+class _UiSnapshotSkill(BaseSkill):
+    """封裝 GUI 分頁按鈕造成的行程／自選股快照異動，讓聊天室 Undo/Redo 與介面操作保持完全一致"""
+
+    name = "_ui_snapshot"
+    description = "GUI 狀態異動快照"
+
+    def __init__(
+        self,
+        kind: str,
+        store: UserPreferencesStore,
+        before_state: Any,
+        after_state: Any,
+    ):
+        self._kind = kind
+        self._store = store
+        self._before = before_state
+        self._after = after_state
+
+    def _apply(self, target_state: Any, action_word: str) -> SkillResult:
+        if self._kind == "schedule":
+            records = [dict(x) for x in target_state] if isinstance(target_state, list) else []
+            self._store.save_custom_tasks(records)
+            opt = ScheduleOptimizer()
+            rows = opt.optimize_daily_schedule(opt.tasks_from_records(records, prefix="u"))
+            return SkillResult(
+                True,
+                f"已{action_word}每日行程變更（目前共 {len(rows)} 個時段）。",
+                data={
+                    "summary": f"已{action_word}每日行程表（共 {len(rows)} 個時段）",
+                    "schedule": rows,
+                    "switch_tab": True,
+                },
+            )
+        wl = list(target_state) if isinstance(target_state, list) else []
+        self._store.save_watchlist(wl)
+        stock_rows = StockAnalyzer().analyze_watchlist(wl)
+        return SkillResult(
+            True,
+            f"已{action_word}自選股清單變更（目前共 {len(wl)} 檔股票）。",
+            data={
+                "summary": f"已{action_word}自選股清單（共 {len(wl)} 檔）",
+                "stocks": stock_rows,
+            },
+        )
+
+    def execute(self, params: dict[str, Any]) -> SkillResult:
+        return self._apply(self._after, "重做")
+
+    def undo(self) -> SkillResult:
+        return self._apply(self._before, "復原")
+
+
+class _UndoRedoWorker(QThread):
+    """在背景執行緒執行 Undo / Redo（避免檔案搬移或自選股網路抓取卡死 Qt 主執行緒）"""
+
+    result_ready = pyqtSignal(str, object)  # ty: ignore[missing-argument]
+
+    def __init__(self, invoker: CommandInvoker, is_undo: bool):
+        super().__init__()
+        self._invoker = invoker
+        self._is_undo = is_undo
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        res = self._invoker.undo_last() if self._is_undo else self._invoker.redo_last()
+        if not self._cancelled:
+            self.result_ready.emit("↩️" if self._is_undo else "↪️", res)
+
+
 class AgentController(QObject):
     """主執行緒控制器：負責對接 SignalBridge 並管理 QThread 生命週期"""
 
@@ -1171,7 +1268,7 @@ class AgentController(QObject):
             )
         )
         self.memory = MemoryManager()
-        self._active_worker: AgentWorker | None = None
+        self._active_worker: QThread | None = None
         self._last_user_prompt: str | None = None
 
         # 綁定組員 A 傳來的事件訊號
@@ -1179,6 +1276,13 @@ class AgentController(QObject):
         self.signals.user_requested_undo.connect(self.handle_undo)
         self.signals.user_requested_redo.connect(self.handle_redo)
         self.signals.confirmation_responded.connect(self.handle_confirm_response)
+        self.signals.ui_mutation_recorded.connect(self.record_ui_mutation)
+
+    def record_ui_mutation(self, kind: str, store: Any, before_state: Any, after_state: Any):
+        """接收 GUI 分頁手動增刪改紀錄並推入 CommandInvoker，確保按下復原時不會洗掉介面新增的項目"""
+        if isinstance(store, UserPreferencesStore) and before_state != after_state:
+            cmd = _UiSnapshotSkill(kind, store, before_state, after_state)
+            self.invoker.push_executed(cmd)
 
     def _start_worker(self, prompt: str, bypass_cache: bool = False):
         worker = AgentWorker(
@@ -1226,29 +1330,41 @@ class AgentController(QObject):
         self._start_worker(last_cmd, bypass_cache=True)
 
     def handle_confirm_response(self, approved: bool):
-        if self._active_worker and self._active_worker.isRunning():
+        if isinstance(self._active_worker, AgentWorker) and self._active_worker.isRunning():
             self._active_worker.set_confirm_result(approved)
 
-    def handle_undo(self):
-        if self._active_worker and self._active_worker.isRunning():
-            self.signals.chat_reply.emit("AI 助手", "⏳ 任務執行中，請等待完成後再復原。")
-            return
-        res = self.invoker.undo_last()
-        icon = "↩️" if res.success else "ℹ️"
+    def _on_undo_redo_finished(self, prefix_icon: str, res: SkillResult):
+        icon = prefix_icon if res.success else "ℹ️"
         self.signals.chat_reply.emit("AI 助手", f"{icon} {res.message}")
         if res.success:
             self._sync_ui_from_skill_data(res.data)
+        self.signals.pet_state_changed.emit("happy" if res.success else "idle")
 
-    def handle_redo(self):
+    def _run_undo_or_redo(self, is_undo: bool, run_async: bool = True):
+        if self._active_worker and self._active_worker.isRunning():
+            action = "復原" if is_undo else "重做"
+            self.signals.chat_reply.emit("AI 助手", f"⏳ 任務執行中，請等待完成後再{action}。")
+            return
+        if not run_async:
+            res = self.invoker.undo_last() if is_undo else self.invoker.redo_last()
+            self._on_undo_redo_finished("↩️" if is_undo else "↪️", res)
+            return
+        self.signals.pet_state_changed.emit("thinking")
+        worker = _UndoRedoWorker(self.invoker, is_undo=is_undo)
+        worker.result_ready.connect(self._on_undo_redo_finished)
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
+        self._active_worker = worker
+        worker.start()
+
+    def handle_undo(self, run_async: bool = True):
+        self._run_undo_or_redo(is_undo=True, run_async=run_async)
+
+    def handle_redo(self, run_async: bool = True):
         if self._active_worker and self._active_worker.isRunning():
             self.signals.chat_reply.emit("AI 助手", "⏳ 任務執行中，請等待完成後再重做。")
             return
         if self.invoker.redo_count > 0:
-            res = self.invoker.redo_last()
-            icon = "↪️" if res.success else "ℹ️"
-            self.signals.chat_reply.emit("AI 助手", f"{icon} {res.message}")
-            if res.success:
-                self._sync_ui_from_skill_data(res.data)
+            self._run_undo_or_redo(is_undo=False, run_async=run_async)
             return
         # 若 Redo Stack 為空（沒有剛復原的操作），則自動重新接收並再次執行上一句指令！
         self._rerun_last_command()
@@ -1268,11 +1384,13 @@ class AgentController(QObject):
         """程式結束前安全停止背景執行緒"""
         worker = self._active_worker
         if worker and worker.isRunning():
-            worker.cancel()
+            cancel_fn = getattr(worker, "cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
             worker.wait(3000)
         self._active_worker = None
 
-    def _cleanup_worker(self, worker: AgentWorker):
+    def _cleanup_worker(self, worker: QThread):
         if self._active_worker is worker:
             self._active_worker = None
         worker.deleteLater()

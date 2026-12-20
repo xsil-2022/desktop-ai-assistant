@@ -1,9 +1,11 @@
+import contextlib
 import ctypes
 import json
 import os
 import shutil
 import stat
 import sys
+import tempfile
 import threading
 import uuid
 from collections import defaultdict
@@ -190,6 +192,9 @@ class OrganizeFilesSkill(BaseSkill):
         self._created_dirs: list[Path] = []
         self._batch_id: str | None = None
         self._history_path: Path | None = history_path
+        # 鎖定 preview() 核准的搬移清單，避免使用者按下確認前插進來的新檔案被一併搬走（防 TOCTOU）
+        self._approved_plan: dict[str, Any] | None = None
+        self._approved_params_key: str | None = None
 
     # ---------------- 系統路徑解析與安全防護 ----------------
     @classmethod
@@ -231,31 +236,108 @@ class OrganizeFilesSkill(BaseSkill):
         return Path(os.path.expanduser(text)).resolve()
 
     @staticmethod
+    def _safe_exists(path: Path) -> bool:
+        try:
+            return path.exists()
+        except OSError:
+            return False
+
+    @staticmethod
     def _is_protected_path(folder: Path) -> bool:
-        """避免誤整理磁碟根目錄、系統關鍵目錄或本專案原始碼根目錄"""
-        resolved = folder.resolve()
+        """避免誤整理磁碟根目錄、系統目錄、家目錄根層、AppData、隱藏設定目錄或本專案整個目錄樹"""
+        try:
+            resolved = folder.resolve()
+        except OSError:
+            return True
+
+        # 1. 磁碟根目錄（例如 C:\、D:\、/）
         if resolved == resolved.parent:
             return True
 
-        lower_path = str(resolved).lower().rstrip("\\/")
-        protected_prefixes = (
-            "c:\\windows",
-            "c:\\program files",
-            "c:\\program files (x86)",
-            "c:\\programdata",
+        # 2. 保護本專案根目錄與所有子目錄（含 agent/、ui/、.venv/、.git/、logs/）
+        project_root = Path(__file__).resolve().parent.parent
+        if resolved == project_root or resolved.is_relative_to(project_root):
+            return True
+
+        # 2.5 允許系統 Temp 目錄下的獨立子資料夾（如 tempfile 測試目錄），但禁止直接整理 Temp 根目錄本身
+        with contextlib.suppress(OSError):
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            if resolved == temp_root:
+                return True
+            if resolved.is_relative_to(temp_root):
+                rel_parts = {p.lower() for p in resolved.relative_to(temp_root).parts}
+                return bool(rel_parts & {".git", ".venv", "venv", ".ssh", ".gnupg", ".aws"})
+
+        # 3. 保護任何版本控制、虛擬環境與私密金鑰目錄
+        sensitive_dir_names = {
+            ".git",
+            ".venv",
+            "venv",
+            "node_modules",
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            "appdata",
+        }
+        if any(part.lower() in sensitive_dir_names for part in resolved.parts):
+            return True
+
+        # 4. 保護使用者家目錄本身與 C:\Users 頂層（仍允許整理家目錄下的 Desktop / Downloads 等子資料夾）
+        with contextlib.suppress(OSError, RuntimeError):
+            home = Path.home().resolve()
+            if resolved in (home, home.parent):
+                return True
+            appdata = home / "AppData"
+            if resolved == appdata or resolved.is_relative_to(appdata):
+                return True
+
+        # 5. 動態保護系統關鍵目錄（不硬編碼 C:，跨磁碟代號皆生效）
+        sys_roots: list[Path] = []
+        for env_key in (
+            "SystemRoot",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "APPDATA",
+            "LOCALAPPDATA",
+        ):
+            raw_env = os.environ.get(env_key, "").strip()
+            if raw_env:
+                with contextlib.suppress(OSError):
+                    sys_roots.append(Path(raw_env).resolve())
+        for fallback_sys in (
+            "C:\\Windows",
+            "C:\\Program Files",
+            "C:\\Program Files (x86)",
+            "C:\\ProgramData",
             "/system",
             "/usr",
             "/etc",
             "/bin",
-        )
-        if lower_path in protected_prefixes or any(
-            lower_path.startswith(p + "\\") for p in protected_prefixes if p.startswith("c:")
+            "/sbin",
+            "/var",
+            "/lib",
         ):
-            return True
+            with contextlib.suppress(OSError):
+                sys_roots.append(Path(fallback_sys).resolve())
 
-        # 保護本專案根目錄（含 main.py 與 core/、ui/）
-        project_root = Path(__file__).resolve().parent.parent
-        return resolved == project_root
+        return any(resolved == root or resolved.is_relative_to(root) for root in sys_roots)
+
+    @classmethod
+    def _is_cloud_placeholder(cls, item: Path) -> bool:
+        """偵測 Windows OneDrive『僅在線上提供』的純雲端佔位檔，避免搬移時意外觸發大量雲端下載或卡死"""
+        if sys.platform != "win32":
+            return False
+        try:
+            attrs = os.stat(item, follow_symlinks=False).st_file_attributes
+            offline_flag = getattr(stat, "FILE_ATTRIBUTE_OFFLINE", 0x1000)
+            recall_open = getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_OPEN", 0x00040000)
+            recall_access = getattr(stat, "FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS", 0x00400000)
+            return bool(attrs & (offline_flag | recall_open | recall_access))
+        except OSError:
+            return False
 
     @classmethod
     def _is_hidden_or_system(cls, item: Path) -> bool:
@@ -347,6 +429,7 @@ class OrganizeFilesSkill(BaseSkill):
         skipped_shortcuts = 0
         skipped_system = 0
         skipped_temp = 0
+        skipped_cloud = 0
         skipped_filtered = 0
 
         try:
@@ -355,10 +438,16 @@ class OrganizeFilesSkill(BaseSkill):
             return None, f"無法讀取資料夾 {folder}：{exc}"
 
         for item in entries:
-            if item.is_symlink() or not item.is_file():
+            try:
+                if item.is_symlink() or not item.is_file():
+                    continue
+            except OSError:
                 continue
             if self._is_hidden_or_system(item):
                 skipped_system += 1
+                continue
+            if self._is_cloud_placeholder(item):
+                skipped_cloud += 1
                 continue
             if self._is_temp_or_locked_name(item):
                 skipped_temp += 1
@@ -393,9 +482,14 @@ class OrganizeFilesSkill(BaseSkill):
             "skipped_shortcuts": skipped_shortcuts,
             "skipped_system": skipped_system,
             "skipped_temp": skipped_temp,
+            "skipped_cloud": skipped_cloud,
             "skipped_filtered": skipped_filtered,
         }
         return plan_info, None
+
+    @staticmethod
+    def _params_signature(params: dict[str, Any]) -> str:
+        return json.dumps(params if isinstance(params, dict) else {}, sort_keys=True, default=str)
 
     @staticmethod
     def _format_skip_summary(plan: dict[str, Any]) -> str:
@@ -404,12 +498,16 @@ class OrganizeFilesSkill(BaseSkill):
             notes.append(f"{plan['skipped_shortcuts']} 個桌面捷徑")
         if plan["skipped_system"]:
             notes.append(f"{plan['skipped_system']} 個隱藏/系統檔")
+        if plan.get("skipped_cloud"):
+            notes.append(f"{plan['skipped_cloud']} 個雲端未下載佔位檔")
         if plan["skipped_temp"]:
             notes.append(f"{plan['skipped_temp']} 個暫存/下載中檔案")
         return "、".join(notes)
 
     def preview(self, params: dict[str, Any]) -> SkillResult | None:
-        """Dry-Run 搬移預覽：實際搬移前先顯示目標資料夾、分類筆數與檔名清單"""
+        """Dry-Run 搬移預覽：實際搬移前先顯示目標資料夾、分類筆數與檔名清單，並鎖定核准清單防 TOCTOU"""
+        self._approved_plan = None
+        self._approved_params_key = None
         plan, err = self._plan_moves(params)
         if err is not None:
             return SkillResult(False, err)
@@ -423,6 +521,9 @@ class OrganizeFilesSkill(BaseSkill):
             if skip_text:
                 msg += f"（已自動保留 {skip_text}）"
             return SkillResult(False, msg)
+
+        self._approved_plan = plan
+        self._approved_params_key = self._params_signature(params)
 
         grouped: dict[str, list[str]] = defaultdict(list)
         for src, category, _ in planned:
@@ -466,15 +567,23 @@ class OrganizeFilesSkill(BaseSkill):
 
     @classmethod
     def _write_history_file(cls, history_path: Path, entries: list[dict[str, Any]]):
+        """以同目錄暫存檔 + os.replace() 原子寫入復原交易紀錄，避免中斷造成紀錄損毀"""
+        tmp_path: Path | None = None
         try:
             history_path.parent.mkdir(parents=True, exist_ok=True)
             trimmed = entries[-cls.MAX_HISTORY_BATCHES :]
-            history_path.write_text(
+            tmp_path = history_path.with_name(
+                f".{history_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(
                 json.dumps(trimmed, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp_path, history_path)
         except OSError:
-            pass
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
 
     def _persist_batch(self, params: dict[str, Any]):
         if self._history_path is None or not self._moved_records:
@@ -526,8 +635,8 @@ class OrganizeFilesSkill(BaseSkill):
                 for pair in entry.get("moved", [])
                 if isinstance(pair, list) and len(pair) == 2
             ]
-            # 僅載入磁碟上仍有檔案待還原的有效批次
-            if not any(dst.exists() for _, dst in moved_pairs):
+            # 僅載入磁碟上仍有檔案待還原的有效批次（遇無權限或離線磁碟安全略過，不影響程式啟動）
+            if not any(cls._safe_exists(dst) for _, dst in moved_pairs):
                 continue
             skill = cls(history_path=path)
             skill._batch_id = str(entry.get("batch_id") or "")
@@ -540,7 +649,18 @@ class OrganizeFilesSkill(BaseSkill):
 
     # ---------------- 執行與復原 ----------------
     def execute(self, params: dict[str, Any]) -> SkillResult:
-        plan, err = self._plan_moves(params)
+        # 若剛通過 preview() 使用者確認，嚴格只搬移當時核准的那份檔案清單（消除 TOCTOU）
+        if self._approved_plan is not None and self._approved_params_key == self._params_signature(
+            params
+        ):
+            plan = self._approved_plan
+            err = None
+            self._approved_plan = None
+            self._approved_params_key = None
+        else:
+            self._approved_plan = None
+            self._approved_params_key = None
+            plan, err = self._plan_moves(params)
         if err is not None:
             return SkillResult(False, err)
 

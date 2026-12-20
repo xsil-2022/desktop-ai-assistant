@@ -1,4 +1,5 @@
 import ast
+import math
 import operator
 import os
 import random
@@ -801,6 +802,11 @@ class OfflinePlanner:
         return None
 
     # ---------------- 7. 安全數學算式求值 ----------------
+    MAX_AST_NODES: ClassVar[int] = 64
+    MAX_POW_EXPONENT: ClassVar[int] = 300
+    MAX_POW_LOG10: ClassVar[float] = 300.0
+    MAX_INT_BITS: ClassVar[int] = 1024
+
     @classmethod
     def _safe_eval_node(cls, node: ast.AST) -> float:
         if isinstance(node, ast.Expression):
@@ -810,15 +816,32 @@ class OfflinePlanner:
             and isinstance(node.value, (int, float))
             and not isinstance(node.value, bool)
         ):
+            if isinstance(node.value, int) and node.value.bit_length() > cls.MAX_INT_BITS:
+                raise ValueError("輸入數字位數過大，已限制計算範圍。")
             return node.value
         if isinstance(node, ast.UnaryOp) and type(node.op) in cls._SAFE_UNARY_OPS:
             return cls._SAFE_UNARY_OPS[type(node.op)](cls._safe_eval_node(node.operand))
         if isinstance(node, ast.BinOp) and type(node.op) in cls._SAFE_BIN_OPS:
             left = cls._safe_eval_node(node.left)
             right = cls._safe_eval_node(node.right)
-            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
-                raise ValueError("次方數字過大，已限制計算範圍。")
-            return cls._SAFE_BIN_OPS[type(node.op)](left, right)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > cls.MAX_POW_EXPONENT:
+                    raise ValueError("次方指數過大，已限制計算範圍。")
+                if abs(left) > 1 and abs(right) > 1:
+                    est_digits = abs(float(right)) * math.log10(abs(left))
+                    if est_digits > cls.MAX_POW_LOG10:
+                        raise ValueError("次方結果超過安全上限（300 位數），已自動攔截。")
+            elif (
+                isinstance(node.op, ast.Mult)
+                and isinstance(left, int)
+                and isinstance(right, int)
+                and (left.bit_length() + right.bit_length()) > cls.MAX_INT_BITS
+            ):
+                raise ValueError("乘法結果超過安全位數上限，已限制計算範圍。")
+            res = cls._SAFE_BIN_OPS[type(node.op)](left, right)
+            if isinstance(res, int) and res.bit_length() > cls.MAX_INT_BITS:
+                raise ValueError("計算結果超過安全位數上限，已限制計算範圍。")
+            return res
         raise ValueError("不支援的算式語法")
 
     def _handle_math_query(self, text: str) -> dict[str, Any] | None:
@@ -857,6 +880,8 @@ class OfflinePlanner:
 
         try:
             tree = ast.parse(expr, mode="eval")
+            if sum(1 for _ in ast.walk(tree)) > self.MAX_AST_NODES:
+                return {"reply": "🧮 算式無法計算：算式過於複雜，已超過安全上限。", "tasks": []}
             value = self._safe_eval_node(tree)
             if isinstance(value, float):
                 formatted = (
@@ -875,28 +900,72 @@ class OfflinePlanner:
             return None
 
     # ---------------- 8. 時間與日期 ----------------
-    @staticmethod
-    def _is_direct_time_query(text: str, lower: str) -> bool:
+    @classmethod
+    def _is_direct_time_query(cls, text: str, lower: str) -> bool:
         """單純詢問現在幾點／今天幾號／星期幾（無額外複合需求）時直接由本機即時讀取系統時鐘回覆"""
-        if lower in ("time", "date", "now", "時間", "日期", "現在時間"):
+        stripped_en = re.sub(r"[?!.,\s]+", " ", lower).strip()
+        if stripped_en in (
+            "time",
+            "date",
+            "now",
+            "current time",
+            "what time is it",
+            "what time is it now",
+            "whats the time",
+            "what's the time",
+            "what day is it",
+            "what is today's date",
+            "today's date",
+        ):
             return True
-        return bool(
-            re.fullmatch(
-                r"(?:請問|幫我看一下|幫我查一下|看一下|現在|今天|目前)?\s*"
-                r"(?:現在|今天|目前)?(?:是)?\s*"
-                r"(?:幾點(?:了|鐘|幾分)?|什麼時間|幾號(?:了)?|幾月幾號|幾月幾日|星期幾|禮拜幾|周幾|週幾|今天日期|現在時間)"
-                r"(?:了|呢|呀|啊|嗎)?[？?！!。]*",
-                text,
-            )
+        if len(text) > 26:
+            return False
+        # 若帶有複合任務、倒數計時或行程指令詞，交由已注入本機時間的 Gemini／規劃器處理
+        compound_blockers = (
+            "還有多久",
+            "距離",
+            "還剩",
+            "行程",
+            "排程",
+            "待辦",
+            "提醒",
+            "鬧鐘",
+            "開會",
+            "吃飯",
+            "整理",
+            "股票",
+            "新聞",
+            "天氣",
+            "穿什麼",
+            "推薦",
+            "為什麼",
         )
+        if any(b in text for b in compound_blockers):
+            return False
+        return cls._is_time_query(text, lower)
 
     @staticmethod
     def _is_time_query(text: str, lower: str) -> bool:
-        if lower in ("time", "date", "now", "時間", "日期"):
+        if lower in ("time", "date", "now", "時間", "日期", "現在時間"):
+            return True
+        en_phrases = ("what time", "current time", "what's the time", "today's date", "what day is")
+        if any(p in lower for p in en_phrases):
             return True
         return any(
             k in text
-            for k in ("幾點", "現在時間", "幾號", "星期幾", "禮拜幾", "今天日期", "今天幾月")
+            for k in (
+                "幾點",
+                "現在時間",
+                "電腦時間",
+                "系統時間",
+                "幾號",
+                "星期幾",
+                "禮拜幾",
+                "周幾",
+                "週幾",
+                "今天日期",
+                "今天幾月",
+            )
         )
 
     def _build_time_text(self) -> str:

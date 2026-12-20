@@ -66,6 +66,7 @@ class StockAnalyzer:
     _cache_ttl_sec: ClassVar[float] = 300.0
     _fail_until: ClassVar[float] = 0.0
     _fail_cooldown_sec: ClassVar[float] = 60.0
+    MAX_CHART_BYTES: ClassVar[int] = 1 * 1024 * 1024  # 1 MB 回應上限
 
     KNOWN_TICKER_NAMES: ClassVar[dict[str, str]] = {
         "2330.TW": "台積電",
@@ -168,7 +169,10 @@ class StockAnalyzer:
         )
         try:
             with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                raw_bytes = resp.read(cls.MAX_CHART_BYTES + 1)
+            if len(raw_bytes) > cls.MAX_CHART_BYTES:
+                raise ConnectionError("Yahoo Finance 回應資料超過 1 MB 安全上限")
+            data = json.loads(raw_bytes.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code in (400, 404):
                 raise LookupError(f"Yahoo Finance 查無股票代號「{ticker}」") from exc

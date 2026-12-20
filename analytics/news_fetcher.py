@@ -115,6 +115,7 @@ class NewsAnalyzer:
     _fail_until: float = 0.0
     _fail_cooldown_sec: float = 60.0
     _last_error: ClassVar[str] = ""
+    MAX_RSS_BYTES: ClassVar[int] = 2 * 1024 * 1024  # 單一 RSS 頻道 2 MB 回應上限
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
@@ -145,7 +146,9 @@ class NewsAnalyzer:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=4) as resp:
-                xml_bytes = resp.read()
+                xml_bytes = resp.read(cls.MAX_RSS_BYTES + 1)
+            if len(xml_bytes) > cls.MAX_RSS_BYTES:
+                return articles
             root = ET.fromstring(xml_bytes)
             for item in root.findall(".//item")[:limit]:
                 raw_title = (item.findtext("title") or "").strip()

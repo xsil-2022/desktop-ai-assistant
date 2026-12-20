@@ -11,4 +11,5 @@ logs/
 .ruff_cache/
 .DS_Store
 Thumbs.db
+all_code.txt
 
